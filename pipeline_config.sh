@@ -32,6 +32,7 @@
 #   POPULATION_KV_BUDGETS - increasing byte budgets, or auto; default pilot: 2 GiB
 #   POPULATION_MAX_RECORDS - source-record cap; default pilot: 4; empty: uncapped
 #   POPULATION_MAX_NEW_TOKENS - maximum generated tokens per request; default 64
+#   POPULATION_BATCH_ALL - 1 covers selected sources in cache-fitting batches; default 0
 #
 # Login-node-only knobs (consumed by prepare_data.sh):
 #   MAX_CHUNK_WORDS   - per-chunk word cap during extraction (default 200)
@@ -143,6 +144,7 @@ esac
 : "${POPULATION_KV_BUDGETS:=2147483648}"
 : "${POPULATION_MAX_RECORDS=4}"
 : "${POPULATION_MAX_NEW_TOKENS:=64}"
+: "${POPULATION_BATCH_ALL:=0}"
 
 # Derived paths.
 #

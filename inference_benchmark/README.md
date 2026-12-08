@@ -22,9 +22,19 @@ the `prompt_mutation/` pipeline.
 ## Populate-then-query protocol
 
 `python -m inference_benchmark.benchmark_cache_population --help` exposes the
-new protocol. Each mutation record supplies one base and one followup. All bases
-run first, then all followups; cache-on resets occur only before each layout,
-after warmup. The isolated-pair CLI and its default behavior are unchanged.
+new protocol. Each mutation record supplies one base and one followup. By
+default all admitted bases run first, then all followups; cache-on resets occur
+before each layout, after warmup. The isolated-pair CLI remains unchanged.
+
+`--batch-all` (Slurm: `POPULATION_BATCH_ALL=1`) covers the entire selected
+corpus in independent cache-fitting batches. Within each batch, all bases
+precede all followups, with a cache reset before each batch. The first/smallest
+budget fixes batch membership and boundaries across every layout and cache
+mode; larger budgets verify them. One engine serves all batches/layouts at the
+same budget and cache mode. `--max-records` caps the total source count.
+Requests carry `batch_index` plus a global `event_index`. Summaries include
+per-batch membership, bounds, evidence and timings; top-level admission is
+the largest batch's bound. A source that cannot fit by itself aborts the run.
 
 Pass all compared layouts and `--selection-file`. The first invocation admits a
 common source set using the real allocated KV pool and a conservative bound on
@@ -43,8 +53,8 @@ There are no warmed-unrelated negative controls in this protocol.
 
 This requires streaming vLLM V1 on one GPU with dense full attention; the worker
 capacity RPC must be validated on the actual installed GPU runtime. See
-`RUNBOOK.md` for the Alliance pilot and 2/4/8-GiB sweep. CPU simulation is complete;
-GPU allocation, observed reuse and timing are not yet validated. Analyze with
+`RUNBOOK.md` for the Alliance pilot and 2/4/8-GiB sweep. The user-reported
+single-batch Narval pilot passed; the batched path still needs its GPU check. Analyze with
 `analysis.analyze_cache_population`, not the pairwise analyzer.
 
 From the Narval login node, use `BENCHMARK_PROTOCOL=populate_then_query bash

@@ -29,6 +29,7 @@ cd "$PROJECT_ROOT"
 echo "Population run: cluster=${SLURM_CLUSTER_NAME:-unknown} host=${HOSTNAME:-unknown} job=$SLURM_JOB_ID"
 echo "  environment=$VENV_DIR model=$MODEL_PATH"
 echo "  budgets=$POPULATION_KV_BUDGETS sources=${POPULATION_MAX_RECORDS:-uncapped}"
+echo "  batch_all=$POPULATION_BATCH_ALL"
 echo "  inputs=$LAYOUT_DIR results=$POPULATION_DIR"
 
 strategies=()
@@ -64,6 +65,12 @@ for mode in $CACHE_MODES; do
 done
 
 mkdir -p "$POPULATION_DIR"
+batch_args=()
+case "$POPULATION_BATCH_ALL" in
+  0) ;;
+  1) batch_args=(--batch-all) ;;
+  *) echo 'ERROR: POPULATION_BATCH_ALL must be 0 or 1.' >&2; exit 1 ;;
+esac
 results=()
 require_selection=()
 for budget in $POPULATION_KV_BUDGETS; do
@@ -78,6 +85,7 @@ for budget in $POPULATION_KV_BUDGETS; do
       --max-new-tokens "$POPULATION_MAX_NEW_TOKENS" \
       --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
       ${kv_args[@]+"${kv_args[@]}"} ${limit_args[@]+"${limit_args[@]}"} \
+      ${batch_args[@]+"${batch_args[@]}"} \
       ${require_selection[@]+"${require_selection[@]}"} \
       --cache-mode "$mode" --order-seed "${ORDER_SEED:-0}" \
       --layouts "${strategies[@]}" --mutation-jsonls "${inputs[@]}" \

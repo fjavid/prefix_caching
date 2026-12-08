@@ -9,13 +9,14 @@ import time
 
 from .benchmark_config import BackendConfig, BenchmarkConfig, DatasetConfig, LayoutTask, OutputConfig
 from .benchmark_prefix_cache import make_backend
-from .cache_population import (PROTOCOL, content_hash, make_trace, prepare_layout,
-                               run_trial, select_sources)
+from .cache_population import (PROTOCOL, combine_evidence, content_hash, make_trace,
+                               prepare_layout, run_trial, select_batches)
 from .case_builder import load_mutation_records
 from .run_metadata import capture_run_metadata
 
 
-def run_population(config, selection_file, max_records=None, require_selection=False):
+def run_population(config, selection_file, max_records=None, require_selection=False,
+                   batch_all=False):
     tasks = config.dataset.layout_tasks
     if not tasks or len({t.layout_name for t in tasks}) != len(tasks):
         raise ValueError('Supply distinct layout names and their mutation files.')
@@ -31,6 +32,9 @@ def run_population(config, selection_file, max_records=None, require_selection=F
     saved = json.loads(selection_path.read_text()) if selection_path.exists() else None
     if require_selection and saved is None:
         raise ValueError('Selection file is required but does not exist.')
+    batching = 'all_fit_batches' if batch_all else 'single'
+    if saved is not None and saved.get('batching', 'single') != batching:
+        raise ValueError('Selection batching mode differs; use a new selection file.')
     out_dir = Path(config.output.output_dir)
     paths = {t.layout_name: out_dir / (config.output.run_name_template.format(layout=t.layout_name)
                                      + '.population.jsonl') for t in tasks}
@@ -42,7 +46,9 @@ def run_population(config, selection_file, max_records=None, require_selection=F
     random.Random(config.dataset.order_seed or 0).shuffle(task_order)
     provenance['layout_execution_order'] = [t.layout_name for t in task_order]
     backend = make_backend(config.backend, population_telemetry=True)
+    startup = time.perf_counter()
     backend.start()
+    startup_seconds = time.perf_counter() - startup
     try:
         capacity = backend.cache_capacity()
         layouts = {name: prepare_layout(records, backend) for name, records in inputs.items()}
@@ -56,16 +62,23 @@ def run_population(config, selection_file, max_records=None, require_selection=F
         if saved is not None and saved['identity'] != identity:
             raise ValueError('Selection manifest does not match the model, tokenized inputs, '
                              'generation limit or block size.')
-        selected_ids, bounds = select_sources(
+        saved_batches = (saved.get('batches', [saved['selected_source_ids']])
+                         if saved is not None else None)
+        batches, bounds = select_batches(
             layouts, capacity, config.backend.max_new_tokens, max_records,
-            saved['selected_source_ids'] if saved is not None else None,
+            saved_batches, batch_all=batch_all,
         )
+        selected_ids = [sid for batch in batches for sid in batch]
+        if saved is not None and selected_ids != saved['selected_source_ids']:
+            raise ValueError('Selection batch membership differs from selected source IDs.')
         if saved is None:
             selection_path.parent.mkdir(parents=True, exist_ok=True)
             saved = {'identity': identity, 'selected_source_ids': selected_ids,
+                     'batching': batching, 'batches': batches,
                      'selection_seed': 0, 'initial_capacity': capacity,
                      'initial_admission': bounds,
-                     'selection_rule': 'Common random prefix fitting every layout; not maximum packing.'}
+                     'selection_rule': 'Fixed random order; common batches fitting every layout. '
+                                       'Single mode stops after the first batch; not maximum packing.'}
             with selection_path.open('x') as stream:
                 json.dump(saved, stream, indent=2)
         # Warmup is outside trial timing. Every cache-on layout resets after it.
@@ -76,20 +89,41 @@ def run_population(config, selection_file, max_records=None, require_selection=F
         out_dir.mkdir(parents=True, exist_ok=True)
         written = []
         for task in task_order:
-            trace = make_trace(layouts[task.layout_name], selected_ids, config.dataset.order_seed or 0)
-            trace_hash = content_hash([(phase, rec['source_id'], rec[phase]) for phase, rec in trace])
-            start = time.perf_counter()
-            rows, evidence = run_trial(backend, trace, capacity['block_size_tokens'])
-            duration = time.perf_counter() - start
+            rows, batch_reports, trace_hashes = [], [], []
+            for batch_index, ids in enumerate(batches):
+                trace = make_trace(layouts[task.layout_name], ids,
+                                   (config.dataset.order_seed or 0) + batch_index)
+                trace_hash = content_hash([(phase, rec['source_id'], rec[phase]) for phase, rec in trace])
+                start = time.perf_counter()
+                batch_rows, evidence = run_trial(backend, trace, capacity['block_size_tokens'])
+                duration = time.perf_counter() - start
+                for row in batch_rows:
+                    row['batch_index'] = batch_index
+                    row['event_index'] += len(rows)
+                rows.extend(batch_rows)
+                batch_reports.append({
+                    'batch_index': batch_index, 'selected_source_ids': ids,
+                    'num_source_records': len(ids), 'num_requests': len(batch_rows),
+                    'trace_sha256': trace_hash, 'admission': bounds[batch_index][task.layout_name],
+                    'evidence': evidence, 'measurement_wall_clock_seconds': duration,
+                })
+                trace_hashes.append(trace_hash)
+                print(f'[population] {task.layout_name}: batch {batch_index + 1}/{len(batches)}; '
+                      f'{len(ids)} sources', flush=True)
+            peak = max((b['admission'] for b in batch_reports), key=lambda b: b['required_blocks'])
             path = paths[task.layout_name]
             summary = {
                 'protocol': PROTOCOL, 'status': 'complete', 'layout_name': task.layout_name,
                 'backend': asdict(config.backend), 'dataset': asdict(config.dataset),
-                'provenance': provenance, 'trace_sha256': trace_hash,
+                'provenance': provenance, 'trace_sha256': content_hash(trace_hashes),
                 'selection_sha256': content_hash(saved), 'selected_source_ids': selected_ids,
                 'num_source_records': len(selected_ids), 'num_requests': len(rows),
-                'capacity': capacity, 'admission': bounds[task.layout_name], 'evidence': evidence,
-                'measurement_wall_clock_seconds': duration,
+                'batching': batching, 'num_batches': len(batches), 'batches': batch_reports,
+                'capacity': capacity, 'admission': peak, 'admission_scope': 'largest_batch',
+                'evidence': combine_evidence([b['evidence'] for b in batch_reports]),
+                'measurement_wall_clock_seconds': sum(
+                    b['measurement_wall_clock_seconds'] for b in batch_reports),
+                'engine_startup_seconds': startup_seconds,
                 'phase_request_wall_clock_seconds': {
                     phase: sum(r['result']['wall_clock_seconds'] for r in rows if r['phase'] == phase)
                     for phase in ('population', 'query')
@@ -102,9 +136,8 @@ def run_population(config, selection_file, max_records=None, require_selection=F
             with path.with_suffix('.summary.json').open('x') as stream:
                 json.dump(summary, stream, indent=2)
             written.append(path)
-            print(f'[population] {task.layout_name}: {len(selected_ids)} sources; '
-                  f'{bounds[task.layout_name]["required_blocks"]}/'
-                  f'{bounds[task.layout_name]["available_blocks"]} blocks -> {path}')
+            print(f'[population] {task.layout_name}: {len(selected_ids)} sources in {len(batches)} batches; '
+                  f'peak {peak["required_blocks"]}/{peak["available_blocks"]} blocks -> {path}')
         return written
     finally:
         backend.stop()
@@ -125,6 +158,8 @@ def main():
                    help='Create on the smallest budget first; reuse for every comparison.')
     p.add_argument('--require-selection', action='store_true')
     p.add_argument('--max-records', type=int, help='Cap source records when creating the selection.')
+    p.add_argument('--batch-all', action='store_true',
+                   help='Cover every selected source in independent cache-fitting batches.')
     p.add_argument('--order-seed', type=int, default=0)
     p.add_argument('--warmup-iters', type=int, default=2)
     p.add_argument('--no-chat-template', action='store_true')
@@ -156,7 +191,7 @@ def main():
                               order_seed=args.order_seed),
         output=OutputConfig(output_dir=args.output_dir, run_name_template=args.run_name_template),
     )
-    run_population(config, args.selection_file, args.max_records, args.require_selection)
+    run_population(config, args.selection_file, args.max_records, args.require_selection, args.batch_all)
 
 
 if __name__ == '__main__':

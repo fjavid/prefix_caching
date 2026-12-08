@@ -20,8 +20,8 @@ engine's actual allocated blocks/bytes.
 
 ## Global constraints and experiment design
 
-- The current runner is still pairwise. Disabling its per-case reset does not
-  turn it into populate-then-query.
+- The pairwise and population runners are separate. Disabling pairwise resets
+  does not turn that runner into populate-then-query.
 - A trial warms up the engine, clears reusable cache state, sends all selected
   bases, then sends all selected followups without a reset between phases.
   Reset again before the next independent trial/layout. Use fresh engines when
@@ -122,6 +122,10 @@ and rejection of incomplete capacity evidence. Confirm pairwise regressions.
 ### Batch 4: GPU pilot and budget sweep
 
 Status: pending; user runs on Alliance or an available Cloud VM.
+
+Update, December 8: the user reported a successful Narval single-batch pilot
+with four pairs, original/chunk_reorder, a 2-GiB BF16 allocation, reset/retention
+checks passed, and zero cache-off hits. The larger matrix remains pending.
 
 1. Stage compatible code, weights, and data. Record GPU/runtime versions.
 2. Smoke-test one layout and one mutation with an explicit budget, checking
@@ -270,3 +274,59 @@ from the index. Hash/symlink checks verified every existing local copy was
 unchanged, and no tracked paths now match `.gitignore`. These tracking removals
 are staged; `.gitignore` and implementation edits remain unstaged for the user's
 commit. Existing Git history was not rewritten. Nothing was committed or pushed.
+
+## Approved extension: full-corpus batches (December 8)
+
+The user approved covering up to 1,000 sources in independent cache-fitting
+batches, rather than expanding only the condition matrix on one small subset.
+QA cleanup remains deferred; measured prefix reuse and TTFT are the objectives.
+
+Implementation:
+- `select_batches` computes prefix-aware costs once, partitions a deterministic
+  source order across all layouts, and covers each selected source once.
+- `--batch-all` / `POPULATION_BATCH_ALL=1` enables this mode; the single-batch
+  pilot remains the default. A manifest fixes batch membership across budgets,
+  modes and repeats. An individually oversized source is an error.
+- A single engine serves every batch/layout for its budget/mode. Reset before
+  each batch, all bases then all followups, and preserve observed-hit checks.
+- Each output row has a batch index and global event index. Summaries retain
+  per-batch admission/reset evidence and counts; top-level admission is a peak.
+- Analysis validates every batch and calculates request-weighted metrics.
+  Existing single-trial files remain readable. Independent repeats stay separate.
+- RUNBOOK contains isolated scratch paths, 1,000-candidate preparation, a
+  32-source/all-budget GPU check, the full first repeat and fixed-manifest repeats.
+
+Validation: CPU simulations cover complete source coverage, unequal batch sizes,
+matched boundaries at larger budgets, one engine per condition, resets between
+batches, first-request cold state, rejection of leaked cache/failed reset,
+per-batch analysis evidence, legacy reports, and Slurm flag/export propagation.
+No GPU inference, downloads or Slurm submissions were performed by the agent.
+The new batch path's GPU validation is pending the user-run check.
+
+Planning estimate from the user-provided pilot: 9.5015 seconds / 16 requests
+= 0.594 seconds/request. The full matrix of 1,000 sources, four layouts, four
+mutations, three budgets, two modes, four repeats and two phases is at most
+768,000 requests: about 127 GPU-hours of request time. Use 8–12 hours/job
+(16 one-GPU jobs) as a provisional planning range, excluding queue/CPU prep.
+This is an extrapolation, not a measured full-study duration.
+
+Local validation: 52 CPU tests completed successfully with
+`.venv/bin/python -B -m unittest discover -s tests`. Shell syntax, the population
+CLI help, five documented shell blocks (syntax only), and `git diff --check`
+also succeeded. The tests include the earlier model-staging repair.
+
+Scoped source review covered the batch planner, runner, analysis, Slurm wiring,
+tests and run instructions. No blockers. Ready to commit. New GPU behavior is
+pending the 32-source Narval check; no full-run timing claim is made.
+Nothing was staged, committed or pushed. Earlier uncommitted staging-repair
+changes were preserved.
+
+Reviewer handoff: review `inference_benchmark/{cache_population,benchmark_cache_population}.py`,
+`analysis/analyze_cache_population.py`, the population flags in
+`pipeline_config.sh` / `run_pipeline.sh` / `submit_cache_population.sh`,
+`tests/{test_population_batches,test_cache_population,test_run_metadata}.py`,
+and the corresponding RUNBOOK/README updates. Verify complete source coverage,
+fixed batch boundaries at larger budgets, real reset boundaries, per-batch
+capacity checks, request weighting and legacy pilot readability. Run the CPU
+test command above. Exclude model assets, caches, generated outputs and agent
+tooling. Review only; do not edit, stage, commit or push.

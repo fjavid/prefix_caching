@@ -84,13 +84,13 @@ def admission_costs(layouts, block_size, max_new_tokens, max_model_len):
     return costs
 
 
-def select_sources(layouts, capacity, max_new_tokens, max_records=None, selected_ids=None):
-    """Admit a fixed random prefix common to every layout, or verify saved IDs.
+def select_batches(layouts, capacity, max_new_tokens, max_records=None,
+                   selected_batches=None, batch_all=False):
+    """Partition a fixed random order into common all-fit batches, or verify it.
 
-    This is a conservative bound, not a maximum packing algorithm. Each prompt
-    contributes unique full prefix blocks plus private rounded generation/tail
-    blocks and a duplicate-block allowance. Reserving all request tails also
-    covers the one active decoder, so active decoding is not counted twice.
+    Costs are computed once. A source appears in exactly one batch. Larger
+    budgets verify saved boundaries instead of merging or enlarging batches.
+    Without batch_all, stop after the first fitting batch (the original pilot).
     """
     names = list(layouts)
     source_ids = sorted(layouts[names[0]])
@@ -99,37 +99,73 @@ def select_sources(layouts, capacity, max_new_tokens, max_records=None, selected
     costs = admission_costs(layouts, capacity['block_size_tokens'], max_new_tokens,
                             capacity['max_model_len'])
     available = capacity['num_gpu_blocks'] - capacity['reserved_blocks']
-    fixed = selected_ids is not None
-    candidates = list(selected_ids) if fixed else source_ids
+    fixed = selected_batches is not None
+    candidates = [sid for batch in selected_batches for sid in batch] if fixed else source_ids
     if not fixed:
         random.Random(0).shuffle(candidates)
         if max_records is not None:
             candidates = candidates[:max_records]
-    if len(set(candidates)) != len(candidates) or not set(candidates) <= set(source_ids):
+    if (not candidates or (fixed and any(not batch for batch in selected_batches))
+            or len(set(candidates)) != len(candidates) or not set(candidates) <= set(source_ids)):
         raise ValueError('Saved selection contains duplicate or unknown sources.')
-    blocks = {n: set() for n in names}
-    private = dict.fromkeys(names, 0)
-    admitted = []
-    for source_id in candidates:
-        needed = {n: len(blocks[n]) + len(costs[n][source_id][0] - blocks[n]) + private[n]
-                  + costs[n][source_id][1] for n in names}
-        if any(value > available for value in needed.values()):
-            if fixed:
-                raise ValueError('Saved working set does not fit this allocated KV pool. '
-                                 'Create a smaller common selection and rerun all conditions.')
-            break
-        admitted.append(source_id)
-        for name in names:
-            blocks[name].update(costs[name][source_id][0])
-            private[name] += costs[name][source_id][1]
-    if not admitted:
-        raise ValueError('KV pool cannot admit even the first complete source pair.')
-    bounds = {n: {
-        'unique_prompt_blocks': len(blocks[n]), 'private_tail_and_decode_blocks': private[n],
-        'required_blocks': len(blocks[n]) + private[n], 'available_blocks': available,
-        'required_bytes': (len(blocks[n]) + private[n]) * capacity['bytes_per_block'],
-    } for n in names}
-    return admitted, bounds
+    batches, bounds = [], []
+
+    def record_batch(ids, blocks, private):
+        batches.append(ids)
+        bounds.append({n: {
+            'unique_prompt_blocks': len(blocks[n]), 'private_tail_and_decode_blocks': private[n],
+            'required_blocks': len(blocks[n]) + private[n], 'available_blocks': available,
+            'required_bytes': (len(blocks[n]) + private[n]) * capacity['bytes_per_block'],
+        } for n in names})
+
+    for group in selected_batches if fixed else [candidates]:
+        blocks = {n: set() for n in names}
+        private = dict.fromkeys(names, 0)
+        admitted = []
+        for source_id in group:
+            needed = {n: len(blocks[n]) + len(costs[n][source_id][0] - blocks[n]) + private[n]
+                      + costs[n][source_id][1] for n in names}
+            if any(value > available for value in needed.values()):
+                if fixed:
+                    raise ValueError('Saved working set does not fit this allocated KV pool. '
+                                     'Create a smaller common selection and rerun all conditions.')
+                if admitted:
+                    if not batch_all:
+                        break
+                    record_batch(admitted, blocks, private)
+                    blocks = {n: set() for n in names}
+                    private = dict.fromkeys(names, 0)
+                    admitted = []
+                if any(len(costs[n][source_id][0]) + costs[n][source_id][1] > available
+                       for n in names):
+                    raise ValueError(f'KV pool cannot admit complete source pair {source_id}.')
+            admitted.append(source_id)
+            for name in names:
+                blocks[name].update(costs[name][source_id][0])
+                private[name] += costs[name][source_id][1]
+        record_batch(admitted, blocks, private)
+    return batches, bounds
+
+
+def select_sources(layouts, capacity, max_new_tokens, max_records=None, selected_ids=None):
+    """Select the original single-trial working set."""
+    batches, bounds = select_batches(
+        layouts, capacity, max_new_tokens, max_records,
+        [selected_ids] if selected_ids is not None else None,
+    )
+    return batches[0], bounds[0]
+
+
+def combine_evidence(evidence):
+    """Keep failed/unknown checks visible when combining independent batches."""
+    combined = dict(evidence[0])
+    for key in ('cache_reset_succeeded', 'reuse_telemetry_complete',
+                'retention_checks_passed', 'cache_off_zero_hits'):
+        values = [item[key] for item in evidence]
+        combined[key] = None if all(v is None for v in values) else all(v is True for v in values)
+    combined['requests_with_guaranteed_hits'] = sum(
+        item['requests_with_guaranteed_hits'] for item in evidence)
+    return combined
 
 
 def make_trace(records, source_ids, order_seed):

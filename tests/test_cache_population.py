@@ -178,6 +178,7 @@ class PopulationSweepTests(unittest.TestCase):
                        CACHE_MODES='on off', ORDER_SEED='3', PYTHON_LOG=str(log),
                        POPULATION_KV_BUDGETS='2147483648 4294967296',
                        POPULATION_MAX_RECORDS='7', POPULATION_MAX_NEW_TOKENS='32',
+                       POPULATION_BATCH_ALL='1',
                        POPULATION_DIR=str(directory / 'results'),
                        POPULATION_SELECTION_FILE=str(directory / 'selection.json'),
                        GPU_MEMORY_UTILIZATION='0.75', SLURM_JOB_ID='12345',
@@ -189,6 +190,7 @@ class PopulationSweepTests(unittest.TestCase):
             self.assertEqual(arguments.count('--kv-cache-memory-bytes\n2147483648\n'), 2)
             self.assertEqual(arguments.count('--kv-cache-memory-bytes\n4294967296\n'), 2)
             self.assertEqual(arguments.count('--max-records\n7\n'), 4)
+            self.assertEqual(arguments.count('--batch-all\n'), 4)
             self.assertEqual(arguments.count('--max-new-tokens\n32\n'), 4)
             self.assertEqual(arguments.count('--order-seed\n3\n'), 4)
             self.assertEqual(arguments.count('--gpu-memory-utilization\n0.75\n'), 4)
@@ -196,11 +198,12 @@ class PopulationSweepTests(unittest.TestCase):
             self.assertEqual(arguments.count(str(directory / 'selection.json')), 4)
             self.assertEqual(arguments.count('analysis.analyze_cache_population'), 1)
             log.write_text('')
-            env.update(POPULATION_KV_BUDGETS='auto', POPULATION_MAX_RECORDS='')
+            env.update(POPULATION_KV_BUDGETS='auto', POPULATION_MAX_RECORDS='', POPULATION_BATCH_ALL='0')
             subprocess.run(['bash', str(root / 'submit_cache_population.sh')], env=env,
                            check=True, capture_output=True, text=True)
             self.assertNotIn('--kv-cache-memory-bytes', log.read_text())
             self.assertNotIn('--max-records', log.read_text())
+            self.assertNotIn('--batch-all', log.read_text())
 
     def test_simulated_sweep_through_analysis_and_unmatched_rejection(self):
         root = Path(__file__).resolve().parents[1]

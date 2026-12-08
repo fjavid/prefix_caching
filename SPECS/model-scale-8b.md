@@ -179,8 +179,9 @@ full backend config; it must additionally reflect `max_model_len` and
 
 - `MODEL_TAG` not in the registry → fail with the list of valid tags.
 - Gated repo, no `HF_TOKEN` → fail before the download attempt.
-- Weights directory exists but is incomplete (interrupted download) → detect and
-  report rather than proceeding into a job that will fail on a compute node.
+- Weights directory exists but is incomplete (interrupted download) → report the
+  missing assets, retry the download in place, and verify completeness before
+  proceeding. Stop if downloading fails or the model is still incomplete.
 - Tokenizer has no chat template → backend warns and passes prompts through
   (already implemented in `backend_base.py`).
 - Prompt exceeding `MAX_MODEL_LEN` after chat-template wrapping: the template

@@ -126,7 +126,8 @@ class RunMetadataTests(unittest.TestCase):
         (external_venv / 'bin/activate').write_text(activate.read_text())
         env.update(BENCHMARK_PROTOCOL='populate_then_query', VENV_DIR=str(external_venv),
                    POPULATION_MAX_RECORDS='4', POPULATION_KV_BUDGETS='2147483648',
-                   POPULATION_MAX_NEW_TOKENS='32', SKIP_MUTATION='0', SKIP_LAYOUTS='0')
+                   POPULATION_MAX_NEW_TOKENS='32', POPULATION_BATCH_ALL='1',
+                   SKIP_MUTATION='0', SKIP_LAYOUTS='0')
         population = subprocess.run(['bash', str(REPO / 'run_pipeline.sh')], env=env,
                                     check=True, text=True, capture_output=True)
         submissions = submission_log.read_text()
@@ -140,6 +141,7 @@ class RunMetadataTests(unittest.TestCase):
         self.assertIn('POPULATION_KV_BUDGETS=2147483648', submissions)
         self.assertIn('POPULATION_MAX_RECORDS=4', submissions)
         self.assertIn('POPULATION_MAX_NEW_TOKENS=32', submissions)
+        self.assertIn('POPULATION_BATCH_ALL=1', submissions)
         self.assertIn('SKIP_ANALYSIS=0', submissions)
         self.assertIn('benchmark_results/repeat_01/population/rag_typo/', population.stdout)
 

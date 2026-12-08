@@ -97,8 +97,12 @@ The launcher stops before submitting if that environment is missing.
 Staging is idempotent: an already-complete weights directory is left alone. A
 directory is complete only when it has `config.json`, every weight shard named
 in its `*.index.json`, and a tokenizer that loads with `local_files_only=True`.
-An interrupted download therefore fails here on the login node rather than on an
-offline compute node. If it reports an incomplete directory, remove it and re-run.
+An incomplete directory is downloaded into again with `hf download --local-dir`,
+which reuses completed files and resumes interrupted downloads where supported.
+Keep the directory, including its `.cache/huggingface` download metadata. Staging
+checks completeness again after downloading and stops before data preparation if
+the download fails or the directory remains incomplete. Resolve any reported
+Hugging Face access or network error, then re-run the same preparation command.
 
 For a gated repo, accept the license on the model page and export `HF_TOKEN`
 first; staging fails before attempting the download if no token is present.
@@ -267,9 +271,10 @@ lower bound. Missing telemetry, failed reset, or fewer hits than that lower
 bound stops the trial. The final prompt token/block may be recomputed for logits;
 the lower bound accounts for this. Eviction events are not directly measured.
 
-**GPU validation is pending.** CPU simulations cover the protocol; worker RPC
-and telemetry access were checked against local vLLM 0.19.1 source. The Alliance
-preparation script pins 0.20.0, whose installed runtime must pass this pilot.
+**The single-batch Narval pilot completed.** The user-reported December 8 pilot
+admitted four pairs at 2 GiB, reported the actual BF16 pool, passed reset/retention
+checks and observed zero cache-off hits. This validates that pilot condition;
+the new batched path and the larger layout/budget sweep still need GPU checks.
 The supported scope is one GPU, dense full attention, no speculative decoding
 or KV transfer. Unsupported pool geometry fails rather than estimating capacity
 from the requested byte limit.
@@ -375,6 +380,157 @@ observed hit-token fraction, QA scores and missing-reference/empty-output rates.
 Meaning-changing followups remain unscored without new references. All-fit
 budgets can legitimately have the same hit rate. Mixed traffic/eviction and
 TensorRT-LLM remain deferred.
+
+### Full population evaluation in cache-fitting batches
+
+Set `POPULATION_BATCH_ALL=1` (Python CLI: `--batch-all`) to cover all selected
+sources instead of stopping at the first fitting group. `POPULATION_MAX_RECORDS`
+caps the **total** source count, not each batch. The smallest budget partitions
+a fixed random source order into groups that fit every layout. The manifest
+stores these groups; later budgets, cache modes and repeats preserve them.
+No source is silently dropped when a batch fills. A source that cannot fit by
+itself causes an error.
+
+Each cache-on batch resets the cache, populates every base, then runs every
+followup. Cache-off batches use the same sequence with prefix caching disabled.
+One engine serves all batches and layouts at a given budget/cache mode.
+Batch resets, individual admission bounds and source coverage are recorded.
+Top-level `admission` is the largest batch's bound, not a sum across batches.
+Analysis weights individual requests equally, including a smaller final batch.
+It still analyzes one mutation/repeat at a time. Earlier single-batch files
+remain readable. There is no cache-pressure/eviction experiment here: all
+batches fit, so larger budgets may have identical hit rates.
+
+The full matrix is four layouts (`original`, `stable_first`,
+`stable_first_blind`, `canonicalize`), four algorithmic mutations
+(`chunk_reorder`, `typo`, `formatting`, `synonym_substitution`), 2/4/8 GiB,
+cache on/off, and four repeats. `stable_first` uses the supplied mutation label;
+report it as such. Cache reuse and TTFT are the primary measurements. QA scores
+remain diagnostics and do not gate this study.
+
+**1. Prepare a separate study directory.** After committing/pushing the code
+locally and pulling it on Narval, run on the login node. Weights/environment
+are reused; the new scratch root preserves the pilot's inputs and outputs.
+Use a new study label if this directory already contains another study.
+
+```bash
+cd "$HOME/work/prefix_caching"
+git pull --ff-only
+export MODEL_TAG=Llama-3.1-8B-Instruct
+export MODEL_PATH="$PWD/models/$MODEL_TAG"
+export SCRATCH_ROOT="$SCRATCH/prefix_caching/population_full_01"
+export WORKLOAD=rag SEMANTIC_CLASS=meaning_preserving GENERATION_CLASS=algorithmic
+export BENCHMARK_PROTOCOL=populate_then_query POPULATION_BATCH_ALL=1
+export STRATEGIES="original stable_first stable_first_blind canonicalize"
+export MUTATION_TYPES="chunk_reorder typo formatting synonym_substitution"
+export POPULATION_MAX_RECORDS=1000 POPULATION_MAX_NEW_TOKENS=64
+export POPULATION_KV_BUDGETS="2147483648 4294967296 8589934592"
+export MAX_MODEL_LEN=2048 MAX_PROMPT_TOKENS=1800
+export GPU_MEMORY_UTILIZATION=0.85
+export SBATCH_GRES=gpu:1 SBATCH_MEM=64G SBATCH_TIME=12:00:00
+unset POPULATION_DIR POPULATION_SELECTION_FILE INPUT_JSONL
+
+MAX_SAMPLES=1000 SPLIT='train[:1000]' bash prepare_data.sh
+```
+
+If data preparation succeeds, submit the CPU mutation/layout stages:
+
+```bash
+RUN_ID=prepare SKIP_MUTATION=0 SKIP_LAYOUTS=0 \
+SKIP_BENCHMARK=1 SKIP_ANALYSIS=1 bash run_pipeline.sh
+squeue -u "$USER"
+```
+
+Wait for **all preparation jobs** to finish with `COMPLETED` / `0:0`.
+Up to 1,000 source records survive preprocessing/mutation generation;
+report the actual counts. Do not regenerate inputs while any study jobs run.
+In a new login session, restore the exports above without rerunning preparation.
+
+**2. Check the new batch path on the GPU.** Use all four layouts for one
+mutation, 32 sources and all three budgets. This starts six engines and
+submits at most 1,536 measured requests. The one-hour request is an allowance.
+
+```bash
+RUN_ID=batch_smoke ORDER_SEED=1 CACHE_MODES="on off" \
+MUTATION_TYPES=chunk_reorder POPULATION_MAX_RECORDS=32 \
+SBATCH_TIME=01:00:00 \
+SKIP_MUTATION=1 SKIP_LAYOUTS=1 SKIP_BENCHMARK=0 SKIP_ANALYSIS=0 \
+bash run_pipeline.sh
+```
+
+After completion, inspect
+`$SCRATCH_ROOT/$MODEL_TAG/benchmark_results/batch_smoke/population/rag_chunk_reorder/analysis.json`.
+Each layout should report 32 sources, more than one batch, complete telemetry,
+successful reset/retention checks and zero cache-off hits. Low QA scores do not
+block continuation. If the new path fails, investigate before the long jobs.
+
+**3. Run the first full repeat.** After the batch check succeeds:
+
+```bash
+RUN_ID=repeat_01 ORDER_SEED=1 CACHE_MODES="off on" \
+SKIP_MUTATION=1 SKIP_LAYOUTS=1 SKIP_BENCHMARK=0 SKIP_ANALYSIS=0 \
+bash run_pipeline.sh
+```
+
+This submits four independent one-GPU jobs, one per mutation; each sweeps all
+four layouts and three budgets. Results and logs are under
+`$SCRATCH_ROOT/$MODEL_TAG/{benchmark_results,logs}/repeat_01/`.
+The first budget creates a separate complete batch manifest for each mutation.
+
+**4. Submit repeats 2–4 after all first-repeat jobs succeed.** This reuses the
+same inputs and per-mutation manifests, varies request/layout order, and
+alternates cache-mode order. It submits twelve one-GPU jobs; Slurm controls
+their concurrency. No input generation runs here.
+
+```bash
+bash <<'BASH'
+set -euo pipefail
+for mutation in $MUTATION_TYPES; do
+  first="$SCRATCH_ROOT/$MODEL_TAG/benchmark_results/repeat_01/population/rag_$mutation"
+  test -f "$first/analysis.json"
+  test -f "$first/selection.json"
+done
+for repeat in 2 3 4; do
+  modes="off on"
+  if (( repeat % 2 == 0 )); then modes="on off"; fi
+  for mutation in $MUTATION_TYPES; do
+    first="$SCRATCH_ROOT/$MODEL_TAG/benchmark_results/repeat_01/population/rag_$mutation"
+    RUN_ID="repeat_0$repeat" ORDER_SEED="$repeat" CACHE_MODES="$modes" \
+    MUTATION_TYPES="$mutation" POPULATION_SELECTION_FILE="$first/selection.json" \
+    SKIP_MUTATION=1 SKIP_LAYOUTS=1 SKIP_BENCHMARK=0 SKIP_ANALYSIS=0 \
+    bash run_pipeline.sh
+  done
+done
+BASH
+```
+
+Summarize each repeat separately; these repeated measurements are not new
+independent source examples. For a failed/partial run, use a new `RUN_ID` and
+the same complete selection manifest. Automatic checkpoint/resume is not
+implemented, and existing result files are not overwritten.
+
+**Runtime estimate.** The reported four-source pilot used 9.5015 seconds for
+16 requests across both cache modes, or 0.594 seconds/request. With 1,000
+sources per mutation:
+
+```text
+one mutation/repeat: 3 budgets × 2 modes × 4 layouts × 2 requests × 1000
+                    = 48,000 requests ≈ 7.9 GPU-hours of request time
+entire study:        4 mutations × 4 repeats = 16 GPU jobs
+                    = 768,000 requests ≈ 127 GPU-hours of request time
+```
+
+Allow roughly **8–12 hours per GPU job** and **130–190 GPU-hours total** as
+an initial planning range, not a measured full-study runtime or upper bound.
+The 12-hour Slurm limit is provisional. Each job starts six engines, not one
+per batch; add startup, tokenization, warmup, reset and analysis time.
+`measurement_wall_clock_seconds` includes each trial's reset and scoring;
+`engine_startup_seconds` is repeated in layout summaries and must be counted
+only once per budget/mode. Replace this estimate using the batch check and
+first full repeat. Prompt/output lengths can change the rate substantially.
+With four GPUs continuously allocated, the initial range is about 32–48 hours
+elapsed for the whole matrix; one GPU takes about 5–8 days. CPU preparation and
+Slurm queue waits are additional and cannot be inferred from this pilot.
 
 ### Repeated runs on the same prompts
 

@@ -8,7 +8,7 @@
 #   bash prep_login.sh                                      # default model
 #   MODEL_TAG=Llama-3.1-8B-Instruct bash prep_login.sh      # a registered model
 #
-# Staging is idempotent: an already-complete weights directory is left alone.
+# Staging skips complete directories and resumes incomplete downloads in place.
 # Gated repos require HF_TOKEN (or HUGGING_FACE_HUB_TOKEN) plus prior license
 # acceptance on the model's Hugging Face page.
 set -euo pipefail
@@ -69,7 +69,10 @@ mkdir -p "$PROJECT_ROOT/models"
 # transformers are available.
 model_dir_complete() {
     local d="$1"
-    [ -f "$d/config.json" ] || return 1
+    if [ ! -f "$d/config.json" ]; then
+        echo "     incomplete: config.json is absent"
+        return 1
+    fi
     python - "$d" <<'PY'
 import glob
 import json
@@ -143,15 +146,8 @@ stage_model() {
             echo "  -> already staged, skipping download."
             return 0
         fi
-        echo "ERROR: $MODEL_PATH exists but is incomplete (see reason above)." >&2
-        echo "       A complete directory has config.json, every weight shard" >&2
-        echo "       named in its *.index.json, and a tokenizer that loads" >&2
-        echo "       offline. This is what an interrupted download leaves" >&2
-        echo "       behind." >&2
-        echo "       Inspect it, then remove and re-run:" >&2
-        echo "         rm -rf '$MODEL_PATH'" >&2
-        echo "         MODEL_TAG=$MODEL_TAG bash prep_login.sh" >&2
-        return 1
+        echo "  -> incomplete directory; retrying download in place."
+        echo "     Hugging Face will reuse files that are already downloaded."
     fi
 
     if [ "$GATED" = "1" ] && [ -z "${HF_TOKEN:-${HUGGING_FACE_HUB_TOKEN:-}}" ]; then
@@ -164,7 +160,12 @@ stage_model() {
 
     echo "  -> downloading..."
     export HF_HUB_DISABLE_XET=1
-    hf download "$MODEL_REPO" --local-dir "$MODEL_PATH"
+    if ! hf download "$MODEL_REPO" --local-dir "$MODEL_PATH"; then
+        echo "ERROR: model download failed; existing files remain in $MODEL_PATH." >&2
+        echo "       Resolve the Hugging Face error above, then re-run:" >&2
+        echo "         MODEL_TAG=$MODEL_TAG bash prep_login.sh" >&2
+        return 1
+    fi
 
     if ! model_dir_complete "$MODEL_PATH"; then
         echo "ERROR: download finished but $MODEL_PATH is still incomplete." >&2

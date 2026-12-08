@@ -165,4 +165,13 @@ partners with equal allocated pools, and successful capacity/reuse checks.
 The report separates population cost from query TTFT mean/p50/p95, paired mean
 TTFT savings, hit-token fractions, and QA coverage/scores/empty outputs. It does
 not create a pairwise unrelated-control noise floor or pool independent repeats.
-Use the Alliance procedure in `RUNBOOK.md`; GPU results are still pending.
+With `--batch-all` in the runner, each source appears in one independent batch.
+Analysis verifies the reset, capacity, membership and event sequence of every
+batch, then pools requests within this one condition/repeat with equal request
+weights. It reports `num_batches`, `batch_sizes` and `num_source_records`.
+`admission` is the largest batch bound, not the total corpus memory footprint.
+Single-trial pilot files remain supported. Batch boundaries and traces must
+match across budgets and cache modes; independent repeats stay separate.
+
+Use the Alliance procedure in `RUNBOOK.md`. The user-reported single-batch
+Narval pilot passed; GPU checks for batching and the full matrix are pending.

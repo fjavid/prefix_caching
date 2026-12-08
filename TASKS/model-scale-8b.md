@@ -74,9 +74,10 @@ Status: done
 Scope:
 - Replace the hardcoded TinyLlama download (`prep_login.sh:39-43`) with staging
   of `$MODEL_TAG` from `$MODEL_REPO` into `$MODEL_PATH`.
-- Skip when the weights directory exists and is non-empty.
+- Skip when the weights directory passes the completeness check.
 - Detect an incomplete directory (present but missing `config.json` or any
-  weight shard) and fail with an actionable message rather than proceeding.
+  weight shard), resume downloading in place, and recheck. Fail with an actionable
+  message if the download fails or the directory remains incomplete.
 - For `GATED=1`, verify `HF_TOKEN` is set before attempting the download; fail
   with the license-acceptance instruction if not.
 - Source `pipeline_config.sh` instead of re-deriving `PROJECT_ROOT` and
@@ -92,9 +93,11 @@ Implementation steps:
 3. Add the existence, completeness, and token guards.
 
 Validation:
-- Stub `$PROJECT_ROOT/models/<tag>/` containing `config.json` → staging is
+- Stub `$PROJECT_ROOT/models/<tag>/` containing config, all shards, and a loadable
+  tokenizer → staging is
   skipped, message printed, no network call attempted.
-- Empty stub directory → fails as incomplete.
+- Incomplete directory → retries download without deleting existing files;
+  failed downloads or incomplete results stop before data preparation.
 - `GATED=1` with `HF_TOKEN` unset → fails before any download, message names the
   model page.
 - `bash -n`.
