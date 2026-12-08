@@ -290,11 +290,96 @@ class VolatileLastLayoutStrategy(BaseLayoutStrategy):
         return OrganizedPrompt(prompt_text=org.prompt_text, strategy_name=self.name, metadata=org.metadata)
 
 
+def _normalize_spaces(text: str) -> str:
+    return ' '.join(text.split())
+
+
+def _checked_rag_sections(prompt: str) -> Dict[str, Any]:
+    sections = _extract_rag_sections(prompt)
+    # The input is the mutation stage's original section order. Reject text
+    # that this parser cannot round-trip, rather than dropping content while
+    # appearing to improve reuse. Whitespace differences are allowed.
+    if not sections['chunks'] or _normalize_spaces(_render_rag(sections, RAG_DEFAULT_ORDER)) != _normalize_spaces(prompt):
+        raise ValueError('RAG layout requires a complete prompt in the mutation-stage section format.')
+    return sections
+
+
+def _checked_scientific_sections(prompt: str) -> Dict[str, str]:
+    sections = _extract_scientific_sections(prompt)
+    labels = re.findall(r'^(Problem|Equation|Parameters|Grid|Constraints|Output Format):$',
+                        prompt, flags=re.M)
+    if len(labels) != len(SCIENTIFIC_LABELS) or set(sections) != set(SCIENTIFIC_LABELS):
+        raise ValueError('Scientific layout requires each structured section exactly once.')
+    return sections
+
+
+class StableFirstBlindLayoutStrategy(BaseLayoutStrategy):
+    """One fixed order per workload, independent of the mutation label."""
+
+    name = 'stable_first_blind'
+
+    def organize_rag(self, prompt: str, mutation_type: Optional[str] = None) -> OrganizedPrompt:
+        order = ['system', 'output', 'chunks', 'query']
+        text = _render_rag(_checked_rag_sections(prompt), order)
+        return OrganizedPrompt(text, self.name, {
+            'changed': text != prompt, 'order': order, 'uses_mutation_type': False,
+        })
+
+    def organize_scientific(self, prompt: str, mutation_type: Optional[str] = None) -> OrganizedPrompt:
+        order = ['equation', 'output_schema', 'problem', 'constraints', 'grid', 'parameters']
+        text = _render_scientific(_checked_scientific_sections(prompt), order)
+        return OrganizedPrompt(text, self.name, {
+            'changed': text != prompt, 'order': order, 'uses_mutation_type': False,
+        })
+
+
+class CanonicalizeLayoutStrategy(BaseLayoutStrategy):
+    """Normalize known formatting wrappers and order without mutation labels.
+
+    RAG chunks carry text, not stable document IDs. Sort normalized chunk text
+    and preserve duplicates. Keep content case, punctuation, and numbers intact.
+    """
+
+    name = 'canonicalize'
+
+    def organize_rag(self, prompt: str, mutation_type: Optional[str] = None) -> OrganizedPrompt:
+        sections = _checked_rag_sections(prompt)
+        wrapper = '### Output Requirements ###\n- '
+        if sections['output'].startswith(wrapper):
+            sections['output'] = sections['output'][len(wrapper):]
+        for name in ('system', 'query', 'output'):
+            sections[name] = _normalize_spaces(sections[name])
+        sections['chunks'] = sorted(_normalize_spaces(chunk) for chunk in sections['chunks'])
+        text = _render_rag(sections, RAG_DEFAULT_ORDER)
+        return OrganizedPrompt(text, self.name, {
+            'changed': text != prompt, 'order': list(RAG_DEFAULT_ORDER),
+            'uses_mutation_type': False, 'chunk_order_key': 'normalized_text',
+        })
+
+    def organize_scientific(self, prompt: str, mutation_type: Optional[str] = None) -> OrganizedPrompt:
+        sections = _checked_scientific_sections(prompt)
+        for name in ('parameters', 'grid', 'constraints'):
+            lines = [line.strip() for line in sections[name].splitlines() if line.strip()]
+            if not all(re.match(r'^- [^:]+:', line) for line in lines):
+                raise ValueError(f'Cannot canonicalize non-key/value scientific section: {name}')
+            sections[name] = '\n'.join(sorted(lines, key=lambda line: line.split(':', 1)[0]))
+        wrapper = 'Please follow this schema exactly:\n'
+        if sections['output_schema'].startswith(wrapper):
+            sections['output_schema'] = sections['output_schema'][len(wrapper):]
+        text = _render_scientific(sections, SCIENTIFIC_DEFAULT_ORDER)
+        return OrganizedPrompt(text, self.name, {
+            'changed': text != prompt, 'order': list(SCIENTIFIC_DEFAULT_ORDER),
+            'uses_mutation_type': False,
+        })
+
+
 def get_layout_strategy(name: str) -> BaseLayoutStrategy:
     strategies = {
         "original": OriginalLayoutStrategy,
         "stable_first": StableFirstLayoutStrategy,
         "volatile_last": VolatileLastLayoutStrategy,
+        "stable_first_blind": StableFirstBlindLayoutStrategy,
+        "canonicalize": CanonicalizeLayoutStrategy,
     }
     if name not in strategies:
         raise ValueError(f"Unsupported layout strategy: {name}")

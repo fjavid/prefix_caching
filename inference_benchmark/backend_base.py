@@ -19,6 +19,8 @@ class GenerationResult:
     prompt_tokens: Optional[int] = None
     output_tokens: Optional[int] = None
     raw: Optional[Dict[str, Any]] = None
+    # Measured by the engine; None means unavailable, never an inferred hit.
+    num_cached_tokens: Optional[int] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -42,6 +44,7 @@ class BackendBase:
         max_model_len: Optional[int] = None,
         apply_chat_template: bool = True,
         tokenizer_path: Optional[str] = None,
+        kv_cache_memory_bytes: Optional[int] = None,
     ) -> None:
         self.model_name = model_name
         self.enable_prefix_caching = enable_prefix_caching
@@ -49,6 +52,7 @@ class BackendBase:
         self.temperature = temperature
         self.top_p = top_p
         self.gpu_memory_utilization = gpu_memory_utilization
+        self.kv_cache_memory_bytes = kv_cache_memory_bytes
         self.trust_remote_code = trust_remote_code
         self.use_async_ttft = use_async_ttft
         self.max_model_len = max_model_len
@@ -169,10 +173,10 @@ class BackendBase:
     def reset_prefix_cache(self) -> bool:
         """Flush the engine's prefix KV cache between cases.
 
-        Subclasses should override. Returns True if the reset actually
-        happened, False if the backend has no working reset path (in which
-        case the caller may want to log a warning since experimental
-        isolation between cases is then NOT guaranteed).
+        Subclasses should override. Returns True when the backend reports a
+        successful reset (or a void-returning API completes without error).
+        False means the reset failed or is unsupported. The isolated runner
+        must stop on False when prefix caching is enabled.
         """
         return False
 

@@ -73,3 +73,20 @@ Each record contains:
 - For the core benchmark, algorithmic mutations should be treated as the primary ground truth.
 - LLM-generated mutations are supported, but should be analyzed in separate buckets.
 - PyTorch is intentionally not pinned in `requirements.txt`; install the version that matches your CUDA setup.
+
+## Narval / Slurm
+
+`prep_login.sh` creates a cluster Python environment and stages offline assets
+on the login node. It defaults to `.venv/` in the checkout; export `VENV_DIR`
+to use another shared location. Environments, models, caches, outputs, job logs
+and local agent tooling are excluded from Git.
+
+`run_pipeline.sh` submits the workload through Slurm. Set
+`BENCHMARK_PROTOCOL=populate_then_query` for the population experiment, or leave
+the default `pairwise` for isolated pairs. The population defaults are four
+source records and a 2-GiB KV budget. Use `RUNBOOK.md` for the complete preparation
+and pilot commands. The GPU worker scripts refuse execution outside Slurm.
+
+Results go under `$SCRATCH/prefix_caching/$MODEL_TAG/benchmark_results/$RUN_ID/`.
+Slurm stdout/stderr go under `$SCRATCH/prefix_caching/$MODEL_TAG/logs/$RUN_ID/`.
+The launcher creates the log directory and supplies its paths to `sbatch`.

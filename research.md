@@ -10,6 +10,13 @@ pipeline runs), and it is not the original project intent (`project_description.
 carries that, unmodified on purpose so the plan of record stays separable from
 what we later learned).
 
+Evidence status: the numerical TinyLlama findings below are historical v5
+observations from before the chat-template fix. Frequent empty outputs make
+them unsuitable as final latency/quality evidence. The 8B run remains pending.
+QA scoring, `canonicalize`, and `stable_first_blind` are implemented and CPU
+checked; their GPU effects have not been measured. Cloud execution is deferred
+until the VM is available; Alliance remains supported.
+
 ---
 
 ## 1. What the project is studying
@@ -48,13 +55,12 @@ new chunks — the retrieved chunks *are* the volatile content, and putting them
 early is the worst available choice. The defensible rule is weaker and more
 interesting: *whatever is stable for your traffic pattern goes first.*
 
-**One layout strategy has been studied, not several.** `prompt_organization/`
-registers three names, but `volatile_last` is a literal alias of `stable_first`
-and `original` is the no-op baseline. Only `stable_first` is a real strategy.
-It is also an **oracle**: it reads the ground-truth `mutation_type` to look up
-which section the mutation touched. A deployed system does not have that
-information in advance, so current numbers are an upper bound on what a
-practical layout policy could achieve.
+The historical runs studied `stable_first` against `original`;
+`volatile_last` is an alias of `stable_first`. `stable_first` reads the
+ground-truth `mutation_type` to identify the modified section. A deployed
+system does not receive that label. Its result is a comparison given extra
+information, not a formal performance upper bound. The newly implemented
+`stable_first_blind` and `canonicalize` await GPU evaluation.
 
 The nuance matters for how this is reported. The *policy* is deployable —
 volatility is usually knowable from a prompt's role structure without any
@@ -90,19 +96,23 @@ Decisions taken so far. Priority order at the end of this section.
 
 ### 2.1 Additional layout strategies
 
-`stable_first` is the only strategy that exists today. Four candidates, in
-descending value:
+Two additions are implemented; `static_preamble` and `block_aligned` remain
+planned:
 
 **`canonicalize`** — make logically-identical prompts *byte*-identical.
 Purely rule-based (regex and string normalization); **no LLM involved**.
-Operations: collapse whitespace, unify case and punctuation, sort structured
-keys, sort retrieved chunks by a stable document ID.
+Implemented operations: collapse RAG whitespace, remove the formatting
+mutator's known wrapper, sort scientific key/value fields, and sort RAG chunks
+by normalized text. The schema has no stable document IDs. Case, punctuation,
+numbers, and duplicate chunks are preserved to avoid changing content. This
+narrows the earlier proposal to unify case and punctuation.
 
 It does **not** fix typos. A typo is a genuine content change; reversing it
 would require a spellchecker, which would also rewrite legitimate text and risk
 altering meaning. `canonicalize` targets *formatting* and *reorder* mutations;
 typos remain `stable_first`'s job. The two strategies are complementary and
-should be measured both separately and combined.
+are measured separately by the current experiment grid. A combined strategy is
+not implemented.
 
 **`static_preamble`** — cross-request rather than pairwise reuse. "Boilerplate"
 here means the fixed text repeated in every prompt (e.g. the RAG system
@@ -115,7 +125,8 @@ different question from "how far into a given pair do the prompts match."
 **`stable_first_blind`** — the non-oracle variant. One fixed section order per
 workload, applied to every request, with no knowledge of which mutation occurred
 or where. Measures how much of the oracle's gain survives in a deployable
-policy.
+policy. Implemented RAG order: system → output requirements → chunks → query.
+See `prompt_organization/README.md` for both workload orders and input limits.
 
 **`block_aligned`** — lowest priority. vLLM checks the cache in 16-token blocks,
 and a block is a hit only if all 16 tokens match. If divergence falls at token
@@ -149,10 +160,19 @@ production deployments actually suffer.
 
 ### 2.3 Meaning-changing mutations
 
-**Decision: included in the next run.** Code already exists. This is the entire
-correctness axis: when a prompt changes meaning while keeping its prefix, the
-cache can serve a fast hit on a prompt that should produce a *different* answer.
-Fast-but-wrong makes this a correctness story rather than only a latency story.
+Meaning-changing generators exist. Their TTFT and overlap can be measured
+without reference answers. Verified answers are needed only for claims about
+answer accuracy; they are not a prerequisite for a latency-only extension.
+Current QA scoring leaves changed followups unscored instead of assuming that
+the original answer still applies. Answers drafted by another LLM are candidate
+labels until checked against evidence or a task with a known answer.
+
+Exact prefix caching recomputes from the first changed token. It does not reuse
+the previous final answer, and a wrong answer alone does not establish a cache
+correctness bug. Cache-on/off agreement is a diagnostic that requires no ground
+truth, but two agreeing outputs can both be wrong. The existing 8B study remains
+the four meaning-preserving mutation types; meaning-changing evaluation is a
+separate extension rather than a blocker for running that study.
 
 ### 2.4 Model scale
 
@@ -161,22 +181,26 @@ acceptable substitute). Rationale: it is the common baseline in serving papers,
 so numbers are comparable, and ~16 GB in bf16 fits a single A100/H100 alongside
 the KV cache.
 
-**Keep the TinyLlama-1.1B runs.** Reporting both sizes shows the effect growing
-with prefill cost, which is itself a result and preempts the objection that
-single-digit-millisecond gains are measurement noise.
+Keep the TinyLlama configuration runnable. Repeat TinyLlama with the corrected
+chat template before making cross-model claims; the saved v5 outputs do not
+establish scaling. Each model's tokenizer filters its own source subset, so
+these runs are not paired cross-model comparisons.
 
-### 2.5 Comparison against position-independent reuse
+### 2.5 Archived: comparison against position-independent reuse
 
-**Decision: compare against at least one such method.** Chosen:
+**Status: archived at the user's request.** Retained as a possible future
+extension; no CacheBlend implementation or experiment is in the active scope.
+The previously selected method was
 **CacheBlend**, shipped as part of **LMCache** (https://github.com/LMCache/LMCache,
 EuroSys'25 best paper). It reuses KV blocks at *any* position by selectively
-recomputing a small number of tokens to restore quality — precisely the method
-that fixes `chunk_reorder`, which no layout strategy can.
+recomputing some tokens to restore quality. It targets reuse when token order
+differs. `canonicalize` instead restores identical chunk order for this
+synthetic mutation, so the comparison must distinguish unchanged-order reuse
+from prompt rewriting and report answer quality for both.
 
-Practical notes: LMCache integrates directly with vLLM, which we already run, so
-this is closer to a configuration change than a new backend. Watch for V1
-KV-connector issues (LMCache issue #3238) and pin a known-good vLLM/LMCache
-version pair.
+If revisited, this requires a validated vLLM/LMCache runtime, explicit chunk
+boundaries, control of both engine and external cache state, and matched
+latency/quality measurements. It is not merely a configuration change.
 
 ### 2.6 Priority order
 
@@ -184,8 +208,16 @@ version pair.
 2. **Meaning-changing mutations** — unlocks the correctness story.
 3. **`canonicalize`** — the direct fix for the one negative result.
 4. **Agentic / tool-use workload** — second geometry.
-5. `stable_first_blind`, `static_preamble`, CacheBlend comparison.
+5. `stable_first_blind`, `static_preamble`.
 6. `block_aligned` — last; bounded, small payoff.
+
+Current implementation status: model selection and staging code, QA exact
+match/token F1/empty-output reporting, `canonicalize`, and `stable_first_blind`
+are present. Next evidence step is the Alliance 8B pilot, followed by a sized
+full sweep and results writeup. `RUNBOOK.md` gives the four-layout grid and
+pilot checks. Meaning-changing ground truth, tool-use, `static_preamble`,
+and `block_aligned` remain future work. CacheBlend is archived and excluded
+from active priorities.
 
 ---
 

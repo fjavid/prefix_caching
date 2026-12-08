@@ -16,8 +16,9 @@ stage and benchmark `Llama-3.1-8B-Instruct` on the cluster.
   or `prepare_data.sh`.
 - Dependencies come from the cluster wheelhouse (`pip install --no-index`). No
   new package without checking `avail_wheels`. `transformers` is already present.
-- No automated test suite exists. Validation is explicit and manual; state what
-  was and was not checked.
+- Targeted CPU regression tests now live in `tests/`; they cover sampling,
+  reset handling, QA scoring, layouts, and pilot checks. They do not validate
+  vLLM execution or GPU measurements; those require the cluster pilot.
 - The TinyLlama-1.1B configuration must stay runnable by setting `MODEL_TAG`
   back to it.
 - Agents do not submit SLURM jobs or download models. Batches 7-10 are run by
@@ -237,16 +238,27 @@ Review notes:
 
 Status: pending
 
-Scope: one mutation type, both layouts, both cache modes, ~50 cases.
+Scope: original spec — one mutation type, both layouts, both cache modes,
+50 cases per condition. The extended study in `RUNBOOK.md` pilots all four
+mutation types with `stable_first_blind` and `canonicalize` added, retaining
+the same baseline conditions. `MAX_CASES=50` now includes 17 exact, 17 partial,
+and 16 unrelated cases when enough records exist.
 
 Validation, all from the produced JSONLs:
 - Engine started at `max_model_len=2048`.
 - `original` layout produces non-empty `text`; the ~97% empty-output rate is
   gone.
-- `reference_answers` present in record metadata.
-- `exact_reuse` gain clearly exceeds the `unrelated_control` noise floor.
+- `base_reference_answers` and `followup_reference_answers` present in case
+  metadata with full coverage. QA EM/F1 and empty-output rates reported for
+  both phases and cache modes.
+- Successful per-case cache reset recorded for cache-on conditions.
+- `exact_reuse` mean gain is positive and exceeds the same layout's
+  `unrelated_control` mean; inspect CIs in the full run. The control can have
+  real shared-prefix reuse from boilerplate.
 - Record measured mean per-request wall-clock and TTFT per layout and cache mode.
-  These replace the estimated timing table in `RUNBOOK.md`.
+  Use `measurement_wall_clock_seconds` to include reset/scoring overhead when
+  sizing the full run. `python -m analysis.check_pilot` checks these artifacts;
+  the complete command is in `RUNBOOK.md`.
 
 Blocks Batch 9 until the measured per-case cost sets the case count and time
 limit.
@@ -259,11 +271,17 @@ Status: pending
 
 Scope: `chunk_reorder`, `typo`, `formatting`, `synonym_substitution` × 2 layouts
 × 2 cache modes, at the case count and time limit set by Batch 8.
+The requested extended study uses four layouts instead, producing 32 benchmark
+JSONLs. Do not mix pilot and full-run artifacts; archive the pilot first.
 
 Validation:
-- All 16 benchmark JSONLs plus summaries present under the 8B namespace.
+- All 16 core (or 32 extended) benchmark JSONLs plus summaries present under the
+  8B namespace.
 - Analysis stage completes; `<tag>.summary.json` produced per mutation type.
-- Noise floor confirms `unrelated_control` remains near zero.
+- Control gain and actual prefix overlap reported per layout; any interpretation
+  accounts for shared template/section prefixes.
+- QA coverage, EM/F1, empty-output rate, and canonicalization collapse rate
+  reported alongside latency gains.
 
 Review notes:
 
@@ -405,6 +423,6 @@ Review notes:
 - A full 8B result set exists for four RAG meaning-preserving mutation types,
   produced with the chat template applied.
 - The `original` layout generates real output; the empty-output artifact is gone.
-- `reference_answers` is present in benchmark records and absent from prompts.
+- Per-request references are present in benchmark metadata and absent from prompts.
 - TinyLlama-1.1B remains runnable by setting `MODEL_TAG` back.
 - `RUNBOOK.md` reflects the model-parameterized workflow with measured timings.

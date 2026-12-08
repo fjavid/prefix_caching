@@ -9,6 +9,15 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
+from inference_benchmark.quality_metrics import score_case_outputs
+
+
+QUALITY_COLUMNS = [
+    f'{phase}_{metric}'
+    for phase in ('base', 'followup')
+    for metric in ('reference_available', 'empty_output', 'exact_match', 'token_f1')
+]
+
 
 def load_benchmark_jsonl(path: str) -> pd.DataFrame:
     """Load one benchmark JSONL into a flat DataFrame.
@@ -41,6 +50,9 @@ def load_benchmark_jsonl(path: str) -> pd.DataFrame:
             # Engine-visible overlap in MODEL tokens, recorded by the benchmark
             # stage. Absent from runs produced before it existed.
             model_overlap = metadata.get("model_token_overlap", {}) or {}
+            quality = score_case_outputs(
+                case, base_result.get('text', ''), follow_result.get('text', ''),
+            )
 
             rows.append({
                 "case_id": case.get("case_id"),
@@ -55,6 +67,7 @@ def load_benchmark_jsonl(path: str) -> pd.DataFrame:
                 "base_ttft_seconds": base_metrics.get("ttft_seconds"),
                 "base_wall_clock_seconds": base_metrics.get("wall_clock_seconds"),
                 "layout_strategy": prompt_org.get("strategy_name", "unknown"),
+                "mutation_collapsed": bool(prompt_org.get("mutation_collapsed", False)),
                 "first_divergence_token": overlap.get("first_divergence_token"),
                 "token_shared_prefix_ratio": overlap.get("token_shared_prefix_ratio"),
                 "followup_prompt_model_tokens": follow_result.get("prompt_tokens"),
@@ -67,6 +80,8 @@ def load_benchmark_jsonl(path: str) -> pd.DataFrame:
                 "semantic_cosine_overlap": overlap.get("semantic_cosine"),
                 "validation_is_valid": validation.get("is_valid"),
                 "severity_combined_score": severity.get("combined_score") if isinstance(severity, dict) else None,
+                **{f'{phase}_{name}': value for phase, scores in quality.items()
+                   for name, value in scores.items()},
             })
     return pd.DataFrame(rows)
 
@@ -74,16 +89,19 @@ def load_benchmark_jsonl(path: str) -> pd.DataFrame:
 def merge_cache_on_off(df: pd.DataFrame) -> pd.DataFrame:
     cache_on = df[df["cache_enabled"] == True].copy()
     cache_off = df[df["cache_enabled"] == False].copy()
+    quality_columns = [column for column in QUALITY_COLUMNS if column in df.columns]
 
     cache_on = cache_on.rename(columns={
         "followup_ttft_seconds": "ttft_on",
         "followup_wall_clock_seconds": "wall_clock_on",
         "followup_tokens_per_second": "tps_on",
+        **{column: column + '_on' for column in quality_columns},
     })
     cache_off = cache_off.rename(columns={
         "followup_ttft_seconds": "ttft_off",
         "followup_wall_clock_seconds": "wall_clock_off",
         "followup_tokens_per_second": "tps_off",
+        **{column: column + '_off' for column in quality_columns},
     })
 
     # case_id alone is NOT unique once multiple layouts are stacked into the same
@@ -110,6 +128,8 @@ def merge_cache_on_off(df: pd.DataFrame) -> pd.DataFrame:
         "validation_is_valid",
         "severity_combined_score",
     ]
+    if 'mutation_collapsed' in df.columns:
+        meta_cols.append('mutation_collapsed')
 
     dup_on = cache_on.duplicated(subset=key_cols).sum()
     dup_off = cache_off.duplicated(subset=key_cols).sum()
@@ -120,8 +140,10 @@ def merge_cache_on_off(df: pd.DataFrame) -> pd.DataFrame:
             "a unique output path per (layout_strategy, cache_mode) should fix this."
         )
 
-    merged = cache_on[key_cols + meta_cols + ["ttft_on", "wall_clock_on", "tps_on"]].merge(
-        cache_off[key_cols + ["ttft_off", "wall_clock_off", "tps_off"]],
+    merged = cache_on[key_cols + meta_cols + ["ttft_on", "wall_clock_on", "tps_on"]
+                      + [column + '_on' for column in quality_columns]].merge(
+        cache_off[key_cols + ["ttft_off", "wall_clock_off", "tps_off"]
+                  + [column + '_off' for column in quality_columns]],
         on=key_cols,
         how="inner",
         validate="one_to_one",
@@ -137,6 +159,28 @@ def merge_cache_on_off(df: pd.DataFrame) -> pd.DataFrame:
         merged["ttft_gain_seconds"] = merged["ttft_off"] - merged["ttft_on"]
         merged["ttft_speedup_ratio"] = merged["ttft_off"] / merged["ttft_on"]
     return merged
+
+
+def summarize_answer_quality(merged: pd.DataFrame) -> List[Dict[str, Any]]:
+    """Keep denominators and cache modes explicit; exclude missing references."""
+    if 'followup_exact_match_on' not in merged.columns:
+        return []
+    rows = []
+    groups = ['workload', 'semantic_class', 'mutation_type', 'layout_strategy', 'relation']
+    for keys, group in merged.groupby(groups):
+        for mode in ('off', 'on'):
+            for phase in ('base', 'followup'):
+                exact = group[f'{phase}_exact_match_{mode}'].dropna()
+                f1 = group[f'{phase}_token_f1_{mode}'].dropna()
+                rows.append({
+                    **dict(zip(groups, keys)), 'cache_mode': mode, 'phase': phase,
+                    'num_requests': len(group), 'num_scored': len(exact),
+                    'reference_coverage': len(exact) / len(group),
+                    'empty_output_rate': float(group[f'{phase}_empty_output_{mode}'].mean()),
+                    'exact_match': float(exact.mean()) if len(exact) else None,
+                    'token_f1': float(f1.mean()) if len(f1) else None,
+                })
+    return rows
 
 
 def _bootstrap_ci(values: np.ndarray, num_boot: int = 1000, seed: int = 0, alpha: float = 0.05) -> Dict[str, float]:
@@ -206,9 +250,16 @@ def summarize(merged: pd.DataFrame, metric: str = "ttft_gain_seconds") -> Dict[s
         return {"note": "No rows after merging cache-on and cache-off results."}
 
     summary: Dict[str, Any] = {"metric": metric}
+    summary['answer_quality'] = summarize_answer_quality(merged)
+    if 'mutation_collapsed' in merged.columns:
+        partial = merged[merged['relation'] == 'partial_reuse']
+        summary['mutation_collapsed_rate_by_layout'] = {
+            str(layout): float(group['mutation_collapsed'].mean())
+            for layout, group in partial.groupby('layout_strategy')
+        }
 
-    # Noise floor: gain on unrelated_control cases (no prefix overlap, so any apparent
-    # speedup is measurement noise / engine warmup that the warmup_iters didn't absorb).
+    # Historical key name: unrelated controls can share template/section prefixes,
+    # so this measures their gain, which need not be pure measurement noise.
     unrelated = merged[merged["relation"] == "unrelated_control"]
     summary["noise_floor"] = _bootstrap_ci(unrelated[metric].to_numpy())
 

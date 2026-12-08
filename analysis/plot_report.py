@@ -87,6 +87,8 @@ MUTATION_MARKERS = {
 LAYOUT_COLORS = {
     "original": "#d62728",      # red
     "stable_first": "#1f77b4",  # blue
+    "stable_first_blind": "#2ca02c",  # green
+    "canonicalize": "#9467bd",  # purple
 }
 
 
@@ -175,18 +177,16 @@ def plot_gain_vs_shared_prefix(df: pd.DataFrame, out_path: Path) -> None:
     ctrl = df.loc[df["relation"] == "unrelated_control", "ttft_gain_seconds"].dropna()
     if not exact.empty:
         ax.axhline(exact.mean() * 1000.0, color="black", lw=1.0, ls="--",
-                   label=f"exact_reuse ceiling ({exact.mean()*1000:.2f} ms)")
+                   label=f"exact_reuse pooled mean ({exact.mean()*1000:.2f} ms)")
     if not ctrl.empty:
         ax.axhline(ctrl.mean() * 1000.0, color="grey", lw=1.0, ls=":",
-                   label=f"unrelated_control floor ({ctrl.mean()*1000:.2f} ms)")
+                   label=f"unrelated_control pooled mean ({ctrl.mean()*1000:.2f} ms)")
     ax.axhline(0, color="black", lw=0.4)
 
     ax.set_xlim(-0.02, 1.02)
     ax.set_xlabel("token_shared_prefix_ratio  (fraction of base prompt shared with mutated)")
-    ax.set_ylabel("ttft_gain_seconds  (ms)")
-    ax.set_title(
-        "TTFT gain vs shared-prefix ratio for altered (volatile last) and original prompt layouts"
-    )
+    ax.set_ylabel("TTFT gain (ms)")
+    ax.set_title("TTFT gain vs shared-prefix ratio by prompt layout")
     # Two-column legend so it fits without overlapping data.
     ax.legend(fontsize=8, loc="upper left", ncol=2, framealpha=0.9)
     fig.tight_layout()

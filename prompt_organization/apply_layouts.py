@@ -45,6 +45,10 @@ def apply_layout(records: List[PromptRecord], strategy_name: str) -> List[Prompt
         ).to_dict()
         metadata["prompt_organization"] = {
             "strategy_name": strategy_name,
+            "mutation_collapsed": (
+                rec.base_prompt != rec.mutated_prompt
+                and base_org.prompt_text == mutated_org.prompt_text
+            ),
             "base_layout_metadata": base_org.metadata,
             "mutated_layout_metadata": mutated_org.metadata,
         }
@@ -77,7 +81,8 @@ def save_records(records: List[PromptRecord], output_path: str) -> Path:
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--input-path", required=True)
-    p.add_argument("--strategy-name", required=True, choices=["original", "stable_first", "volatile_last"])
+    p.add_argument("--strategy-name", required=True,
+                   choices=["original", "stable_first", "volatile_last", "stable_first_blind", "canonicalize"])
     p.add_argument("--output-path", required=True)
     args = p.parse_args()
 

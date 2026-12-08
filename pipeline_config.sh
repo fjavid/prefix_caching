@@ -4,7 +4,8 @@
 #
 # Knobs:
 #   SLURM_ACCOUNT   - cluster account
-#   PROJECT_ROOT    - repo root on the cluster (must contain .venv/, models/, etc.)
+#   PROJECT_ROOT    - repo root on the cluster (defaults to this script's directory)
+#   VENV_DIR        - cluster Python environment; created by prep_login.sh
 #   SCRATCH_ROOT    - cluster artifact root (mutation, layouts, benchmarks, analysis)
 #   Local mirror    - repo outputs/ (see paths.py); sync from $SCRATCH after cluster runs
 #   MODEL_TAG       - selects the model from the registry below. Also namespaces
@@ -17,10 +18,20 @@
 #   SEMANTIC_CLASS  - meaning_preserving | meaning_changing
 #   GENERATION_CLASS- algorithmic | llm_generated
 #   MUTATION_TYPE   - e.g. chunk_reorder, field_reorder, parameter_change, ...
-#   STRATEGIES      - space-separated layout names (original stable_first volatile_last)
+#   STRATEGIES      - original, stable_first, stable_first_blind, canonicalize
+#                     (volatile_last remains an alias of stable_first)
 #   CACHE_MODES     - space-separated; subset of "off on"
 #   MAX_CASES       - cap benchmark cases per run; empty means all. Use for the
 #                     pilot that measures per-case cost before a full sweep.
+#   RUN_ID          - optional result subdirectory; reuse inputs across repeats
+#   ORDER_SEED      - optional benchmark execution-order seed (selection is fixed)
+#   GPU_MEMORY_UTILIZATION - overall vLLM GPU-memory fraction (default 0.85)
+#   KV_CACHE_MEMORY_BYTES  - optional explicit KV pool size per GPU; takes
+#                            precedence over the fraction for KV sizing
+#   BENCHMARK_PROTOCOL - pairwise (default) | populate_then_query
+#   POPULATION_KV_BUDGETS - increasing byte budgets, or auto; default pilot: 2 GiB
+#   POPULATION_MAX_RECORDS - source-record cap; default pilot: 4; empty: uncapped
+#   POPULATION_MAX_NEW_TOKENS - maximum generated tokens per request; default 64
 #
 # Login-node-only knobs (consumed by prepare_data.sh):
 #   MAX_CHUNK_WORDS   - per-chunk word cap during extraction (default 200)
@@ -44,8 +55,9 @@
 
 : "${SLURM_ACCOUNT:=def-mmehride}"
 
-: "${PROJECT_ROOT:=$HOME/work/prefix_caching}"
-: "${SCRATCH_ROOT:=$SCRATCH/prefix_caching}"
+: "${PROJECT_ROOT:=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)}"
+: "${VENV_DIR:=$PROJECT_ROOT/.venv}"
+: "${SCRATCH_ROOT:=${SCRATCH:?Set SCRATCH to your cluster scratch directory, or export SCRATCH_ROOT.}/prefix_caching}"
 
 # ---------------------------------------------------------------------------
 # Model registry.
@@ -123,6 +135,14 @@ esac
 
 : "${STRATEGIES:=original stable_first}"
 : "${CACHE_MODES:=off on}"
+: "${RUN_ID:=}"
+: "${ORDER_SEED:=}"
+: "${GPU_MEMORY_UTILIZATION:=0.85}"
+: "${KV_CACHE_MEMORY_BYTES:=}"
+: "${BENCHMARK_PROTOCOL:=pairwise}"
+: "${POPULATION_KV_BUDGETS:=2147483648}"
+: "${POPULATION_MAX_RECORDS=4}"
+: "${POPULATION_MAX_NEW_TOKENS:=64}"
 
 # Derived paths.
 #
@@ -137,7 +157,17 @@ MUTATION_DIR="$MUTATION_ROOT/$WORKLOAD/$SEMANTIC_CLASS/$GENERATION_CLASS/$MUTATI
 LAYOUT_DIR="$MODEL_SCRATCH_ROOT/prompt_organization"
 BENCH_DIR="$MODEL_SCRATCH_ROOT/benchmark_results"
 ANALYSIS_DIR="$MODEL_SCRATCH_ROOT/analysis"
+SLURM_LOG_DIR="$MODEL_SCRATCH_ROOT/logs"
 PROCESSED_DIR="$MODEL_SCRATCH_ROOT/processed"
+if [[ -n "$RUN_ID" ]]; then
+  if [[ ! "$RUN_ID" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
+    echo "ERROR: RUN_ID must be a single label using letters, digits, dots, underscores, or hyphens." >&2
+    exit 1
+  fi
+  BENCH_DIR="$BENCH_DIR/$RUN_ID"
+  ANALYSIS_DIR="$ANALYSIS_DIR/$RUN_ID"
+  SLURM_LOG_DIR="$SLURM_LOG_DIR/$RUN_ID"
+fi
 
 # Common naming tag, e.g. rag_chunk_reorder
 TAG="${WORKLOAD}_${MUTATION_TYPE}"
@@ -150,8 +180,14 @@ load_modules() {
 }
 
 activate_venv() {
+  if [[ ! -f "$VENV_DIR/bin/activate" ]]; then
+    echo "ERROR: Python environment not found at $VENV_DIR." >&2
+    echo "Run MODEL_TAG=$MODEL_TAG bash prep_login.sh on the login node first," >&2
+    echo "or export VENV_DIR pointing to an existing compatible environment." >&2
+    return 1
+  fi
   # shellcheck disable=SC1091
-  source "$PROJECT_ROOT/.venv/bin/activate"
+  source "$VENV_DIR/bin/activate"
 }
 
 set_offline_env() {

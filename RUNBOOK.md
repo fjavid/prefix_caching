@@ -5,6 +5,11 @@ Operational procedure for running this pipeline on Alliance Canada clusters.
 For what each stage does, see `README.md` and the per-module READMEs. This file
 covers order of operations, node placement, and per-model settings.
 
+Alliance Canada remains an execution target. Google Cloud with one A100 is an
+option for runs that fit, but the VM is currently unavailable and the portable
+launcher is deferred. The commands below use Alliance's existing SLURM path.
+No 8B pilot or full-run result has yet been verified in this checkout.
+
 ## Execution model
 
 The pipeline is designed for a SLURM cluster with the following constraint:
@@ -18,11 +23,22 @@ Path layout:
 
 | Root | Variable | Contents |
 |---|---|---|
-| `$HOME/work/prefix_caching` | `PROJECT_ROOT` | repo, `.venv/`, `models/<MODEL_TAG>/`, `hf_cache/`, `wheelhouse/` |
-| `$SCRATCH/prefix_caching/<MODEL_TAG>` | `MODEL_SCRATCH_ROOT` | `processed/`, `mutation/`, `prompt_organization/`, `benchmark_results/`, `analysis/` |
+| directory containing `pipeline_config.sh` | `PROJECT_ROOT` | repo, `models/<MODEL_TAG>/`, `hf_cache/`, `wheelhouse/` |
+| `$PROJECT_ROOT/.venv` | `VENV_DIR` | cluster environment, created on the login node and activated inside Slurm jobs |
+| `$SCRATCH/prefix_caching/<MODEL_TAG>` | `MODEL_SCRATCH_ROOT` | `processed/`, `mutation/`, `prompt_organization/`, `benchmark_results/`, `analysis/`, `logs/` |
 | `outputs/` in the repo | — | local mirror; rsync target after a run |
 
 Default account is `def-mmehride` (`SLURM_ACCOUNT` in `pipeline_config.sh`).
+The launcher uses that account for every submission. `RUN_ID` adds a directory
+under benchmark results, analysis and logs. Slurm logs are directed to
+`$MODEL_SCRATCH_ROOT/logs/$RUN_ID/%x-%j.out` and `.err`; the login-node launcher
+creates the directory before submitting. An unset `SCRATCH` without an explicit
+`SCRATCH_ROOT` is an error, rather than falling back to the checkout.
+
+Agent tooling/instructions and agent review handoffs are local-only and ignored
+by Git, as are virtual environments, generated outputs, models/caches, temporary
+files and job logs. Research specifications and experiment task plans remain
+tracked. None of the ignored runtime assets are installed by `git pull`.
 
 ## Model selection
 
@@ -64,10 +80,19 @@ cd $HOME/work/prefix_caching
 MODEL_TAG=Llama-3.1-8B-Instruct bash prep_login.sh
 ```
 
-Builds `.venv` from the Alliance wheelhouse (`pip install --no-index`), installs
+Creates the environment at `VENV_DIR` if absent, uses the Alliance wheelhouse
+(`pip install --no-index`), installs
 `vllm==0.20.0`, stages the selected model, and pre-caches the datasets and
 validation models the compute nodes will need offline. Ends by running
 `prepare_data.sh` for the same `MODEL_TAG`.
+
+Having access only to a login node is sufficient: preparation performs downloads
+and CPU data setup there; GPU inference is submitted with `run_pipeline.sh` and
+executes on an allocated compute node. Do not copy a macOS `.venv` to Narval.
+To keep the cluster environment outside the checkout, export, for example,
+`VENV_DIR="$HOME/venvs/prefix_caching"` before preparation and submission. Both
+scripts use the same path. It must be on a filesystem visible to compute nodes.
+The launcher stops before submitting if that environment is missing.
 
 Staging is idempotent: an already-complete weights directory is left alone. A
 directory is complete only when it has `config.json`, every weight shard named
@@ -82,9 +107,10 @@ Note `requirements.txt` must not contain `vllm`; the version is pinned inside
 `prep_login.sh` because it comes from the cluster wheelhouse. Check what is
 available with `avail_wheels "vllm"` before changing the pin.
 
-**Staging a second model re-runs the whole venv build, the vLLM install, and the
-dataset pre-cache before reaching the download.** That is wasteful but harmless;
-the model download itself is skipped if already complete.
+Staging a second model reuses the environment directory, re-runs package
+installation and dataset/model pre-caching, and skips complete model downloads.
+For a smaller initial prepared dataset, set `MAX_SAMPLES=100 SPLIT='train[:100]'`
+when running `prep_login.sh`; these values also reach its data-preparation step.
 
 ## Stage 2 — Login node, once per data configuration
 
@@ -98,6 +124,12 @@ Downloads and preprocesses the RAG source data into
 Defaults: `LLukas22/nq-simplified`, `SPLIT=train[:1000]`, `MAX_SAMPLES=1000`,
 `MIN_CHUNKS=3`, `MAX_CHUNKS=4`, `MAX_CHUNK_WORDS=200`. `MAX_PROMPT_TOKENS` and
 `TOKENIZER_PATH` come from the registry.
+
+Refresh this file before the QA-scored study if it predates reference-answer
+support. The source dataset's `answers.text` becomes `reference_answers` in
+prepared examples and mutation records. Regenerate mutations and layouts too;
+reusing old files cannot recover missing references. The pilot checker requires
+complete per-request reference coverage.
 
 The budget is applied to the **untemplated** prompt, but the engine sees the
 prompt after the chat template is applied, so the constraint is:
@@ -128,6 +160,12 @@ Submits one independent `afterok`-chained SLURM sequence per mutation type:
 both `MODEL_TAG` and `TAG=${WORKLOAD}_${MUTATION_TYPE}`, so neither parallel
 chains nor different models collide.
 
+This is the default `BENCHMARK_PROTOCOL=pairwise`. With
+`BENCHMARK_PROTOCOL=populate_then_query`, the last two stages are one Slurm job
+running `submit_cache_population.sh`, including population-specific analysis.
+`SKIP_ANALYSIS=1` suppresses that analysis; for later re-analysis use
+`python -m analysis.analyze_cache_population` on saved population traces.
+
 The benchmark stage receives `--max-model-len $MAX_MODEL_LEN` and per-model
 `--mem` / `--time` / `--gres` as sbatch **command-line** options, which override
 the static `#SBATCH` directives in `submit_interface_benchmark.sh`. Those
@@ -148,6 +186,20 @@ and takes precedence over `MUTATION_TYPE` when set.
 | `STRATEGIES` | `original stable_first` |
 | `CACHE_MODES` | `off on` |
 | `MAX_CASES` | unset (all cases) — set for a pilot |
+| `RUN_ID` | unset — optional benchmark/analysis result subdirectory |
+| `ORDER_SEED` | unset — optional shuffle of measured layout/case order |
+| `GPU_MEMORY_UTILIZATION` | `0.85` — overall vLLM memory fraction |
+| `KV_CACHE_MEMORY_BYTES` | unset — explicit KV pool bytes per GPU |
+| `BENCHMARK_PROTOCOL` | `pairwise` or `populate_then_query` |
+| `VENV_DIR` | `$PROJECT_ROOT/.venv` — shared cluster environment |
+| `POPULATION_MAX_RECORDS` | `4` — source-record cap, only for population selection creation |
+| `POPULATION_KV_BUDGETS` | `2147483648` — one 2-GiB population pilot budget |
+
+`MAX_CASES` limits benchmark pairs per layout and cache mode, with deterministic
+sampling across the available relations. It does not limit source records.
+With enough records, `MAX_CASES=50` selects 17 exact-reuse, 17 partial-reuse, and
+16 unrelated-control cases. A cap smaller than the number of available
+relations is rejected. Unset, it keeps the full run's existing case order.
 
 Stage skips: `SKIP_MUTATION`, `SKIP_LAYOUTS`, `SKIP_BENCHMARK`, `SKIP_ANALYSIS`
 (set to `1`). To re-benchmark without regenerating prompts:
@@ -156,13 +208,220 @@ Stage skips: `SKIP_MUTATION`, `SKIP_LAYOUTS`, `SKIP_BENCHMARK`, `SKIP_ANALYSIS`
 MODEL_TAG=Llama-3.1-8B-Instruct SKIP_MUTATION=1 SKIP_LAYOUTS=1 ./run_pipeline.sh
 ```
 
-`MODEL_TAG` is required here too. Omitted, it silently resolves to the default
-tag and re-benchmarks TinyLlama against the 8B namespace's layout files — or
-fails because they do not exist.
+`MODEL_TAG` is required here too. Omitted, it resolves to TinyLlama and its
+artifact namespace, or fails if those layout files do not exist.
 
 The benchmark stage starts one vLLM engine per cache mode and sweeps all layouts
 on it. This is deliberate: constructing a fresh engine per layout introduced
 ~0.5 ms of per-case variance, which is comparable to the effect being measured.
+
+### GPU and KV-memory controls
+
+Both controls reach the Python benchmark through `run_pipeline.sh` and the
+benchmark job. The direct CLI equivalents are `--gpu-memory-utilization` and
+`--kv-cache-memory-bytes`.
+
+```bash
+export GPU_MEMORY_UTILIZATION=0.85
+export KV_CACHE_MEMORY_BYTES=2147483648  # 2 GiB per GPU
+```
+
+The explicit byte limit takes precedence over the fraction for KV sizing.
+Weights and runtime allocations still need space outside that KV pool.
+`GPU_MEMORY_UTILIZATION` must be in `(0, 1]`; an explicit byte limit must be
+positive. The CLI accepts an integer number of bytes, not a `2GiB` suffix.
+Unset or empty `KV_CACHE_MEMORY_BYTES` restores automatic sizing from the
+fraction. Both configured values are saved in each benchmark summary.
+
+For controlled cache-capacity comparisons, vary the byte limit while keeping
+the other settings fixed. Sweeping the fraction while the byte limit is set
+does not create a different KV-budget condition. Use a distinct `RUN_ID` for
+each budget/repeat to preserve the outputs.
+
+Both controls are also available in the separate populate-then-query runner
+below. Changing memory settings or disabling pairwise resets alone does not
+implement that protocol.
+
+### Populate-then-query pilot and budget sweep
+
+`submit_cache_population.sh` uses staged layout files for **one mutation type**.
+It starts a fresh engine for each budget/cache mode, warms up once, then resets
+before each cache-on layout. Every selected base completes before any followup
+starts; there is no reset between phases. Each source contributes two requests,
+without the pairwise exact/partial/unrelated expansion.
+
+The first budget creates a selection manifest common to all requested layouts.
+Admission counts unique full prefix blocks from both phases, private rounded
+prompt tails plus maximum generation for every request, a duplicate final-block
+allowance, and vLLM's reserved null block. Generated suffixes are conservatively
+retained even after completion. This bounds the complete trial, including its
+active decoder. It can admit fewer records than an empirical maximum.
+Later budgets and cache modes must fit **the same selection**; they never enlarge
+it. Increasing `POPULATION_MAX_RECORDS` affects only a new selection file.
+
+Capacity comes from the running vLLM V1 worker's allocated KV configuration,
+including actual blocks, page bytes and dtype. Prefix matching uses the engine
+tokenizer, and those exact token IDs are submitted. Per-request
+`num_cached_tokens` is measured separately from the guaranteed prompt-prefix
+lower bound. Missing telemetry, failed reset, or fewer hits than that lower
+bound stops the trial. The final prompt token/block may be recomputed for logits;
+the lower bound accounts for this. Eviction events are not directly measured.
+
+**GPU validation is pending.** CPU simulations cover the protocol; worker RPC
+and telemetry access were checked against local vLLM 0.19.1 source. The Alliance
+preparation script pins 0.20.0, whose installed runtime must pass this pilot.
+The supported scope is one GPU, dense full attention, no speculative decoding
+or KV transfer. Unsupported pool geometry fails rather than estimating capacity
+from the requested byte limit.
+
+On the Narval login node, after pulling the committed code and completing
+`prep_login.sh` for the chosen model:
+
+```bash
+export MODEL_TAG=Llama-3.1-8B-Instruct
+export BENCHMARK_PROTOCOL=populate_then_query
+export MUTATION_TYPE=chunk_reorder
+export STRATEGIES="original"
+export CACHE_MODES="on off"
+export RUN_ID=population_pilot_01
+export ORDER_SEED=1
+export POPULATION_MAX_RECORDS=4
+export POPULATION_KV_BUDGETS="2147483648"
+export GPU_MEMORY_UTILIZATION=0.85
+export SBATCH_MEM=64G
+export SBATCH_TIME=01:00:00
+export SBATCH_GRES=gpu:1
+bash run_pipeline.sh
+```
+
+Use the GPU resource spelling available on your cluster. The time request is a
+pilot allowance, not a measured runtime estimate. The launcher submits mutation
+and layout preparation, then the population benchmark/analysis, all through
+Slurm dependencies. It runs no inference on the login node. If current,
+model-specific mutation/layout inputs already exist, set `SKIP_MUTATION=1`
+and `SKIP_LAYOUTS=1` to submit only the population job. The historical May files
+used flat paths; the new model-specific directories must be prepared first.
+
+By default, results go to `$BENCH_DIR/population/$TAG/`, with `selection.json`, per-layout
+`*.population.jsonl` / `*.population.summary.json`, and `analysis.json`.
+Use a new `RUN_ID` for each new run: existing result files are never overwritten.
+No jobs have been submitted by the coding agent.
+
+For this pilot on your account, the default paths are:
+
+```text
+/scratch/fjavid/prefix_caching/Llama-3.1-8B-Instruct/benchmark_results/population_pilot_01/population/rag_chunk_reorder/
+/scratch/fjavid/prefix_caching/Llama-3.1-8B-Instruct/logs/population_pilot_01/
+```
+
+Prefer the launcher over bare `sbatch submit_cache_population.sh`: its command-line
+overrides resolve the model resources and scratch log paths. The worker's static
+`#SBATCH` defaults cannot expand shell configuration variables.
+
+Before expanding, inspect actual capacity, admitted count, successful reset,
+nonzero guaranteed/observed query hits, TTFT, output lengths and QA coverage.
+For an exact-prefix diagnostic, run `canonicalize` on formatting/chunk-reorder
+inputs whose mutations collapse after canonicalization. `original` retains the
+mutation and exercises partial-prefix reuse. Neither diagnostic adds requests
+to the main trace. A layout with zero guaranteed hits cannot establish retention
+empirically, even when its capacity bound fits.
+
+For a matched sweep, choose a new run label, all desired layouts, a record cap
+(empty means uncapped), and increasing byte budgets:
+
+```bash
+export RUN_ID=population_sweep_01
+export STRATEGIES="original stable_first stable_first_blind canonicalize"
+export POPULATION_MAX_RECORDS=50
+export POPULATION_KV_BUDGETS="2147483648 4294967296 8589934592"
+export SBATCH_TIME=06:00:00
+export SKIP_MUTATION=1
+export SKIP_LAYOUTS=0  # produce all four layouts from the same mutations
+bash run_pipeline.sh
+```
+
+The smallest budget sets the common working set across all four layouts. If
+another condition cannot fit the saved set, use a smaller cap and a new run
+label, then rerun every condition. For additional mutation types, submit
+separate chains with `MUTATION_TYPE` changed and `SKIP_MUTATION=0`, or set
+`MUTATION_TYPES` to the desired list. For independent repeats, reuse prepared
+inputs with `SKIP_MUTATION=1 SKIP_LAYOUTS=1`, vary
+`ORDER_SEED` and alternate `CACHE_MODES`; set `POPULATION_SELECTION_FILE` to the
+first repeat's manifest to keep source membership identical. Keep all layout
+inputs and code fixed. Analyze repeats separately.
+
+`POPULATION_KV_BUDGETS=auto` performs a separate automatic-sizing experiment
+using `GPU_MEMORY_UTILIZATION`. This sweep script uses `POPULATION_KV_BUDGETS`,
+not the pairwise `KV_CACHE_MEMORY_BYTES` variable. Increasing the fraction with
+an explicit byte budget does not increase that KV budget.
+
+The same Python entry point works inside an allocated GPU environment or on
+Google Cloud when the VM is available. For re-analysis, set `POPULATION_DIR` in
+the current shell to the result directory printed by the job (the script's
+internal variables do not propagate back to your login shell):
+
+```bash
+python -m inference_benchmark.benchmark_cache_population --help
+export POPULATION_DIR=/path/to/the/completed/population/rag_chunk_reorder
+python -m analysis.analyze_cache_population \
+  "$POPULATION_DIR"/*.population.jsonl --output "$POPULATION_DIR/analysis.json"
+```
+
+For direct Python use, create `--selection-file` on the smallest budget and
+reuse it with `--require-selection` for later conditions. Pass all compared
+layouts every time. The analyzer checks matched traces/configuration and reports
+population cost separately from query TTFT p50/p95, paired mean TTFT saving,
+observed hit-token fraction, QA scores and missing-reference/empty-output rates.
+Meaning-changing followups remain unscored without new references. All-fit
+budgets can legitimately have the same hit rate. Mixed traffic/eviction and
+TensorRT-LLM remain deferred.
+
+### Repeated runs on the same prompts
+
+After the pilot has finished creating and validating all mutation/layout files,
+reuse those files for independent repeats. `RUN_ID` isolates benchmark and
+analysis outputs; prepared examples, mutations, and layouts stay shared under
+the model namespace. Do not regenerate those inputs while repeats are queued
+or running. Each job starts fresh engines as usual and retains per-case resets.
+
+This example submits four repeats with different execution-order seeds and
+alternates which cache mode runs first. Set the measured `SBATCH_TIME` and the
+cluster's GPU request before submitting, as for the full study below:
+
+```bash
+export MODEL_TAG=Llama-3.1-8B-Instruct
+export STRATEGIES="original stable_first stable_first_blind canonicalize"
+export MUTATION_TYPES="chunk_reorder typo formatting synonym_substitution"
+for repeat in 1 2 3 4; do
+  if (( repeat % 2 )); then modes="off on"; else modes="on off"; fi
+  RUN_ID="study_repeat_$repeat" ORDER_SEED="$repeat" CACHE_MODES="$modes" \
+    MAX_CASES= SKIP_MUTATION=1 SKIP_LAYOUTS=1 ./run_pipeline.sh
+done
+```
+
+This is four times the inference work of one sweep. Outputs land in
+`benchmark_results/study_repeat_1/`, `analysis/study_repeat_1/`, etc. Choose new
+labels for a new experiment; reusing a label overwrites that repeat's files.
+For re-analysis on the login node, pass the same `MODEL_TAG` and `RUN_ID` to
+`analyze_local.sh`.
+
+`ORDER_SEED` changes execution order, not case selection, unrelated-pair
+assignment, or warmup prompts. Use the same seed in both cache modes of a
+repeat. Layout ordering is randomized, not guaranteed to cover every
+permutation. `CACHE_MODES` controls cache-mode order explicitly.
+
+Analyze each repeat separately and compare its summary statistics. Existing
+bootstrap CIs describe variation across cases within a repeat; they do not
+estimate between-run variation. Do not pool repeat JSONLs as independent cases
+in one analysis invocation. The current merger rejects their repeated case IDs.
+
+Each benchmark `.summary.json` now includes `provenance`: source/input hashes,
+Git revision/dirty status, available local model/tokenizer revision metadata,
+package versions, NVIDIA GPU inventory/allocation, and execution-order seed.
+Metadata collection runs outside the timed measurement loop and requires no
+network. Missing Git/GPU/revision information is recorded as unknown. Model
+weight contents are not hashed; a recorded download revision cannot detect a
+later manual weight edit.
 
 ## Stage 4 — Monitor
 
@@ -170,7 +429,9 @@ on it. This is deliberate: constructing a fresh engine per layout introduced
 squeue -u $USER
 ```
 
-Logs land in the submit directory as `<jobname>-<jobid>.out` / `.err`.
+With `run_pipeline.sh`, logs land under
+`$SCRATCH/prefix_caching/$MODEL_TAG/logs/$RUN_ID/` as
+`<jobname>-<jobid>.out` / `.err`. If `RUN_ID` is unset, they go directly in `logs/`.
 
 ## Stage 5 — Retrieve and analyze
 
@@ -260,8 +521,10 @@ the registry value. Omitting the flag still reproduces the old behavior.
 
 ### Sizing `max_model_len`
 
-Required window is `MAX_PROMPT_TOKENS + chat_template_overhead + max_new_tokens`
-= `1800 + 15 + 64 = 1879`.
+Required window is `MAX_PROMPT_TOKENS + chat_template_overhead + max_new_tokens`.
+For TinyLlama the measured overhead gives `1800 + 15 + 64 = 1879`. The 15-token
+overhead is not an 8B measurement; verify actual Llama-3.1 prompt lengths in
+the pilot, including layout and mutation changes.
 
 Measured against the v5 runs (all `outputs/benchmark_results/*.jsonl`), the
 largest untemplated prompt produced was **1615 tokens**, p99 1295, mean 584. The
@@ -312,33 +575,96 @@ recommendation is worse than no table:
    job issues `2 cache modes × 2 layouts × 2 requests = 8` requests per case. The
    withdrawn table counted 4.
 
-What to do instead — this is Batch 8 of `TASKS/model-scale-8b.md`:
+### 8B pilot and full study
+
+After staging weights and refreshing data on the login node, run a 50-case
+pilot for each of the four mutation types. Include the two newly implemented
+layouts to test the extended study. Use your cluster's accepted GPU type; the
+example requests one A100 per benchmark job:
 
 ```bash
-MODEL_TAG=Llama-3.1-8B-Instruct MAX_CASES=50 MUTATION_TYPES=chunk_reorder \
-  ./run_pipeline.sh
+export MODEL_TAG=Llama-3.1-8B-Instruct
+export STRATEGIES="original stable_first stable_first_blind canonicalize"
+export MUTATION_TYPES="chunk_reorder typo formatting synonym_substitution"
+export SBATCH_GRES=gpu:a100:1
+MAX_CASES=50 SKIP_MUTATION=0 SKIP_LAYOUTS=0 ./run_pipeline.sh
 ```
 
-From the resulting JSONLs, record mean per-request wall-clock and TTFT per layout
-and cache mode. Then:
+Each mutation chain starts two engines sequentially (cache off, then on), with
+four layouts per engine: `50 × 4 × 2 × 2 = 800` measured requests per chain,
+3,200 across the four pilots. SLURM may schedule these independent chains
+concurrently; each job needs only one GPU. For the original two-layout spec,
+set `STRATEGIES="original stable_first"` instead: 400 requests per pilot and
+16 full-run JSONLs. The extended study produces 32 JSONLs plus their summaries.
+
+Check `num_cases_by_relation` in each benchmark summary: this pilot should have
+17 exact, 17 partial, and 16 unrelated cases per layout/cache mode. Cache-enabled
+runs stop if a required reset fails or is unsupported; successful measured
+records carry `cache_reset_succeeded=true`. Cache-off runs do not require reset.
+Older vLLM reset APIs without a return value count normal completion as success.
+
+Once all pilot chains finish, run the CPU-only checker on the login node with
+the repo environment active. These commands assume the default scratch root;
+use the same custom root as the run if overridden:
+
+```bash
+export MODEL_TAG=Llama-3.1-8B-Instruct
+ROOT=$SCRATCH/prefix_caching/$MODEL_TAG
+.venv/bin/python -m analysis.check_pilot \
+  --input-paths "$ROOT"/benchmark_results/rag_{chunk_reorder,typo,formatting,synonym_substitution}_{original,stable_first,stable_first_blind,canonicalize}_cache_{off,on}.jsonl \
+  --layouts original stable_first stable_first_blind canonicalize \
+  --full-cases 3000 \
+  --output-path "$ROOT/analysis/pilot.check.json"
+```
+
+For the two-layout study, remove the other two names from both the file list
+and `--layouts`. The checker reports missing conditions, references, empty
+outputs, reset outcomes, QA EM/F1, and measured request/loop timings. Its default
+5% empty-output threshold is an adjustable pilot screen, not an accuracy target.
+Exact-reuse mean TTFT gain must be positive and exceed the same layout's control
+mean. Unrelated requests share some boilerplate; do not require their gain to
+be exactly zero. Inspect full-run confidence intervals before making claims.
+
+`estimated_measurement_seconds_by_mutation` extrapolates the measured loop:
 
 ```
-seconds per case = 2 cache modes × 2 layouts × 2 requests × mean request time
-required time    = cases × seconds per case + engine startup
+per-job measurement time = full cases × sum(seconds per case for each layout/cache mode)
+allocation time         = measurement time + both engine startups + warmup + output writing + headroom
 ```
 
-Allow ~10 min per job for engine startup; loading 16 GB of weights is
-substantially slower than TinyLlama's 2.2 GB. Pick `SBATCH_TIME` from that, then
-record the measured numbers here.
+Unlike summing request latency alone, this includes per-case resets, overlap
+calculation, and scoring. Measure startup separately from job logs. Choose
+`SBATCH_TIME` from the slowest mutation's estimate and observed overhead, or
+submit mutation types separately with individual limits. No measured 8B limit
+is available yet.
 
 `SBATCH_TIME=06:00:00` in the registry is a **placeholder chosen to be safely
 large**, not a derived value. It exists so a first run is not killed by the
 `02:30:00` default; it is not evidence that 3000 cases fit.
 
-On case count: 3000 per mutation type gives 1000 samples per relation cell, which
-is what the 1.1B runs used. Halving it widens confidence intervals by ~1.41×
-(they scale as 1/sqrt(N)). Decide from the measured per-case cost, and state the
-count actually used in `FINDINGS.md`.
+Archive the pilot before the full run: benchmark filenames are reused. This
+example creates a new directory and stops if it already exists:
+
+```bash
+mkdir "$ROOT/pilot_50" && cp -a "$ROOT/benchmark_results" "$ROOT/analysis" "$ROOT/pilot_50/"
+```
+
+Set and export the measured `SBATCH_TIME` first, then reuse the pilot's mutation
+and layout files with the same model, mutation list, and four strategies:
+
+```bash
+MODEL_TAG=Llama-3.1-8B-Instruct \
+STRATEGIES="original stable_first stable_first_blind canonicalize" \
+MUTATION_TYPES="chunk_reorder typo formatting synonym_substitution" \
+MAX_CASES= SKIP_MUTATION=1 SKIP_LAYOUTS=1 ./run_pipeline.sh
+```
+
+Unset/empty `MAX_CASES` runs all available pairs. If 1,000 mutation records
+survive filtering there are 3,000 pairs per layout/cache mode; synonym filtering
+can leave fewer. Record actual counts, coverage, EM/F1, empty-output rate, TTFT
+and control CIs in `FINDINGS.md` after collecting the artifacts. The two new
+layouts have no measured GPU result yet, and 8B staging/pilot/full-run tasks
+remain pending until those steps run on Alliance.
 
 ### Downloading a gated model
 

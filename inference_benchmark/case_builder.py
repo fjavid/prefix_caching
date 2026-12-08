@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, asdict
+from itertools import islice, zip_longest
 from typing import List, Dict, Any, Optional
 import json
 import random
@@ -96,7 +97,17 @@ def build_cases(
     partial_cases: List[BenchmarkCase] = []
     degenerate: List[str] = []
     for rec in mutation_records:
-        if rec.base_prompt == rec.mutated_prompt:
+        organization = rec.metadata.get('prompt_organization', {})
+        canonicalized = (
+            rec.semantic_class == 'meaning_preserving'
+            and organization.get('strategy_name') == 'canonicalize'
+            and organization.get('mutation_collapsed') is True
+        )
+        # Normalization can remove an originally non-identical mutation. Keep
+        # its partial-reuse case paired with the other layouts: the exact hit
+        # after organization is the effect being measured. Raw no-op mutations
+        # and collapsed meaning-changing mutations remain errors.
+        if rec.base_prompt == rec.mutated_prompt and not canonicalized:
             degenerate.append(rec.prompt_id)
             continue
         # A meaning-preserving mutation leaves the correct answer unchanged by
@@ -162,15 +173,41 @@ def build_cases(
                 metadata=_case_metadata(rec, _reference_answers(other)),
             ))
 
-    all_cases: List[BenchmarkCase] = []
+    case_groups: List[List[BenchmarkCase]] = []
     if 'exact_reuse' in include_relations:
-        all_cases.extend(exact_cases)
+        case_groups.append(exact_cases)
     if 'partial_reuse' in include_relations:
-        all_cases.extend(partial_cases)
+        case_groups.append(partial_cases)
     if 'unrelated_control' in include_relations:
-        all_cases.extend(unrelated_cases)
+        case_groups.append(unrelated_cases)
 
-    all_cases = shard_list(all_cases, shard_index=shard_index, num_shards=num_shards)
-    if max_cases is not None:
-        all_cases = all_cases[:max_cases]
-    return all_cases
+    if max_cases is None:
+        # Preserve the order and shard boundaries of existing full runs.
+        all_cases = [case for group in case_groups for case in group]
+        return shard_list(all_cases, shard_index=shard_index, num_shards=num_shards)
+
+    if max_cases <= 0:
+        raise ValueError('max_cases must be positive; omit it to run all cases.')
+    # Shard each relation before sampling so a capped shard is also a balanced
+    # pilot. Sampling a prefix of the concatenated list selected only exact
+    # reuse whenever the cap was smaller than the number of source records.
+    case_groups = [
+        shard_list(group, shard_index=shard_index, num_shards=num_shards)
+        for group in case_groups
+    ]
+    case_groups = [group for group in case_groups if group]
+    if max_cases < len(case_groups):
+        raise ValueError(
+            f'max_cases must be at least {len(case_groups)} to include every '
+            'available relation; select fewer relations for a smaller run.'
+        )
+    # The same records and seed select the same case IDs across layouts and
+    # cache modes. Round-robin selection keeps counts within one of each other
+    # until a relation runs out of cases.
+    for group in case_groups:
+        rng.shuffle(group)
+    balanced_cases = (
+        case for row in zip_longest(*case_groups)
+        for case in row if case is not None
+    )
+    return list(islice(balanced_cases, max_cases))

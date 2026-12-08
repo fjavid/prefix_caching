@@ -15,7 +15,9 @@ Analyze benchmark results to identify:
 
 - `analyze_prefix_cache.py` — load multiple benchmark JSONLs (all strategies and cache modes),
   flatten to one DataFrame, merge cache-on/off into per-case gain/speedup, and emit a
-  summary with bootstrap CIs and an `unrelated_control`-based noise floor.
+  summary with bootstrap CIs, an `unrelated_control` baseline, and QA scores.
+- `check_pilot.py` — CPU-only checks of 8B pilot artifacts and runtime estimates
+  before allocating the full sweep; see `RUNBOOK.md` for the command.
 - `plot_prefix_cache_results.py` — plots:
   - `*_by_relation_and_layout.png` — grouped bar: mean gain per relation x layout
   - `*_box_partial_reuse_by_layout.png` — distribution box per layout
@@ -113,8 +115,10 @@ want the end-to-end view. TTFT requires the async vLLM backend
 
 - `metric` — which column was summarized.
 - `noise_floor` — bootstrap mean / median / 95% CI of the metric on
-  `unrelated_control` cases. Any per-strategy gain that overlaps this band
-  should be treated as measurement noise, not signal.
+  `unrelated_control` cases. This historical key names a control baseline:
+  unrelated questions can still share template and section prefixes, especially
+  after layout changes. Its gain is not necessarily pure measurement noise.
+  Compare against the control for the same layout and inspect token overlap.
 - `by_layout_strategy[strategy][relation]` — per-cell bootstrap CI.
 - `partial_reuse_by_mutation_type[mutation]` — gain restricted to partial_reuse.
 - `mutation_type_x_layout_strategy` — full cross-tab (this is the table that
@@ -124,3 +128,41 @@ want the end-to-end view. TTFT requires the async vLLM backend
   recovers performance over the naive baseline; CI lo > 0 is the strong
   significance bar.
 - `partial_reuse_by_prefix_bin` — gain bucketed by shared prefix ratio.
+- `mutation_collapsed_rate_by_layout` — fraction of partial-reuse cases made
+  identical by layout normalization. Their source relation remains partial reuse
+  for matched comparisons across layouts.
+- `answer_quality` — rows grouped by workload, semantic class, mutation type,
+  layout, relation, cache mode, and request phase (`base` / `followup`). Each row
+  includes `num_requests`, `num_scored`, `reference_coverage`,
+  `empty_output_rate`, `exact_match`, and `token_f1`. Scores are fractions in
+  `[0, 1]`; missing references are excluded from accuracy denominators. An
+  entirely unscored group has `null` accuracy. Empty-output rate includes all
+  requests, regardless of reference availability.
+
+Quality is recomputed from saved text and per-request references when loading
+JSONLs, so existing runs with those references can be scored without inference.
+Older runs carrying only `reference_answers` have no unambiguous per-request
+ground truth and remain unscored. See `inference_benchmark/README.md` for the
+normalization and meaning-changing-reference limits. Flat CSVs contain the
+per-request scores; merged CSVs retain separate `_on` / `_off` score columns.
+
+`check_pilot` requires all requested layout/cache conditions, matching case IDs,
+all three relations, recorded chat-template/TTFT/context settings, and successful
+cache-on resets. It checks complete QA reference coverage and a configurable
+empty-output threshold (default 5%), and screens for positive exact-reuse mean
+TTFT gain exceeding the same layout's control mean. Exit code 1 means a check
+failed. Passing is a pilot screen, not an accuracy threshold or a significance
+claim; inspect the reported QA scores and full-run confidence intervals.
+
+## Population experiments
+
+`python -m analysis.analyze_cache_population INPUTS... --output report.json`
+reads complete `*.population.jsonl` files and their adjacent summaries from one
+mutation sweep/repeat. It requires a shared selection manifest, matching token
+traces/settings/provenance, the same budget grid across layouts, cache-on/off
+partners with equal allocated pools, and successful capacity/reuse checks.
+
+The report separates population cost from query TTFT mean/p50/p95, paired mean
+TTFT savings, hit-token fractions, and QA coverage/scores/empty outputs. It does
+not create a pairwise unrelated-control noise floor or pool independent repeats.
+Use the Alliance procedure in `RUNBOOK.md`; GPU results are still pending.

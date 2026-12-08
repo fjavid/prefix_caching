@@ -27,6 +27,10 @@
 # and scheduling slack. Bump if you scale N or strategies.
 
 set -euo pipefail
+if [[ -z "${SLURM_JOB_ID:-}" ]]; then
+  echo 'ERROR: This is a Slurm worker. Use bash run_pipeline.sh from the login node.' >&2
+  exit 1
+fi
 
 # Under sbatch, the script is run from a spool dir, so BASH_SOURCE is unreliable.
 # Prefer PIPELINE_DIR (set by run_pipeline.sh), then SLURM_SUBMIT_DIR, then BASH_SOURCE.
@@ -89,6 +93,9 @@ echo "  model                       = $MODEL_PATH"
 echo "  max_model_len               = $MAX_MODEL_LEN"
 echo "  use_async_ttft              = $USE_ASYNC_TTFT"
 echo "  reset_cache_between_cases   = $RESET_CACHE_BETWEEN_CASES"
+echo "  run_id / order_seed        = $RUN_ID / $ORDER_SEED"
+echo "  gpu_memory_utilization     = $GPU_MEMORY_UTILIZATION"
+echo "  kv_cache_memory_bytes      = $KV_CACHE_MEMORY_BYTES (if set, overrides fraction for KV sizing)"
 # Resource request actually granted, which may differ from the static #SBATCH
 # directives above when run_pipeline.sh supplied command-line overrides.
 echo "  granted mem / time / gres   = ${SLURM_MEM_PER_NODE:-?} / ${SLURM_JOB_ID:+see scontrol} / ${SLURM_JOB_GPUS:-?}"
@@ -114,12 +121,23 @@ for cache_mode in $RUN_CACHE_MODES; do
   if [[ -n "${MAX_CASES:-}" ]]; then
     max_cases_flag=(--max-cases "$MAX_CASES")
   fi
+  order_seed_flag=()
+  if [[ -n "$ORDER_SEED" ]]; then
+    order_seed_flag=(--order-seed "$ORDER_SEED")
+  fi
+  kv_cache_flag=()
+  if [[ -n "$KV_CACHE_MEMORY_BYTES" ]]; then
+    kv_cache_flag=(--kv-cache-memory-bytes "$KV_CACHE_MEMORY_BYTES")
+  fi
 
   python -m inference_benchmark.benchmark_prefix_cache \
     --backend-name vllm \
     --model-name "$MODEL_PATH" \
     --max-model-len "$MAX_MODEL_LEN" \
+    --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
     ${max_cases_flag[@]+"${max_cases_flag[@]}"} \
+    ${order_seed_flag[@]+"${order_seed_flag[@]}"} \
+    ${kv_cache_flag[@]+"${kv_cache_flag[@]}"} \
     $cache_flag \
     $async_flag \
     $reset_flag \

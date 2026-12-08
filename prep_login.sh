@@ -13,11 +13,6 @@
 # acceptance on the model's Hugging Face page.
 set -euo pipefail
 
-module --force purge
-module load StdEnv/2023
-module load gcc/12.3 arrow/24.0.0 opencv/4.13 python/3.12
-module load scipy-stack/2025a
-
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 # Single source of truth for PROJECT_ROOT, SCRATCH_ROOT, the model registry
 # (MODEL_TAG -> MODEL_REPO / MODEL_PATH / GATED), and the MODEL_TAG-namespaced
@@ -25,13 +20,17 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 # SLURM stages cannot disagree about where anything lives.
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/pipeline_config.sh"
+load_modules
+cd "$PROJECT_ROOT"
 
 mkdir -p "$PROJECT_ROOT"/{wheelhouse,hf_cache}
 # Namespaced per model, matching what the SLURM stages read and write.
 mkdir -p "$PROCESSED_DIR" "$MUTATION_ROOT" "$LAYOUT_DIR" "$BENCH_DIR" "$ANALYSIS_DIR"
 
-virtualenv --no-download "$PROJECT_ROOT/.venv"
-source "$PROJECT_ROOT/.venv/bin/activate"
+if [[ ! -f "$VENV_DIR/bin/activate" ]]; then
+    virtualenv --no-download "$VENV_DIR"
+fi
+activate_venv
 
 pip install --no-index --upgrade pip
 
@@ -52,6 +51,7 @@ pip install --no-index "$BERT_WHEEL"
 export HF_HOME="$PROJECT_ROOT/hf_cache"
 export TRANSFORMERS_CACHE="$PROJECT_ROOT/hf_cache"
 export HF_DATASETS_CACHE="$PROJECT_ROOT/hf_cache/datasets"
+unset HF_HUB_OFFLINE TRANSFORMERS_OFFLINE HF_DATASETS_OFFLINE || true
 
 mkdir -p "$PROJECT_ROOT/models"
 
@@ -204,7 +204,7 @@ echo "Base prep complete."
 # MODEL_TAG is exported so the child process resolves the same registry entry
 # and writes into the same namespace; prepare_data.sh would otherwise fall back
 # to the default model.
-export MODEL_TAG
+export MODEL_TAG PROJECT_ROOT SCRATCH_ROOT VENV_DIR
 echo ""
 echo "Running data preparation step for MODEL_TAG=$MODEL_TAG..."
 bash "$SCRIPT_DIR/prepare_data.sh"

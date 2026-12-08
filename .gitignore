@@ -1,16 +1,65 @@
+# Local agent tooling, instructions, context templates and review handoffs.
+# Research specifications and experiment task plans remain shared documentation.
+/.agent/
+/.agents/
+/.claude/
+/.codex/
+/.grok/
+/.gemini/
+/.cursor/
+/.opencode/
+/.aider*
+/AGENTS.md
+/AGENT_CONFIG.md
+/CLAUDE.md
+/CODEX.md
+/GROK.md
+/GEMINI.md
+/WORKFLOW.md
+/ARCHITECTURE.md
+/REPO_CONTEXT.md
+/scripts/sync_agent_instructions.py
+/TASKS/handoffs/
+
+# Python environments, bytecode, test/tool caches and build products.
 .venv/
-.vscode/
-outputs/
-models/
-.DS_Store
-prompt_mutation/__pycache__/
-prompt_organization/__pycache__/
-analysis/__pycache__/
-inference_benchmark/__pycache__/
+venv/
+env/
 __pycache__/
-hf_cache/
-wheelhouse/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+*.egg-info/
+build/
+dist/
+.coverage
+htmlcov/
 frozen-requirements.txt
 
-# agent scratch space
+# Generated results, datasets, downloaded assets and scratch files.
+outputs/
+output/
 tmp/
+temp/
+scratch/
+logs/
+models/
+checkpoints/
+hf_cache/
+wheelhouse/
+.cache/
+*.whl
+*.out
+*.err
+*.log
+
+# Local credentials and editor settings.
+.env
+.env.*
+!.env.example
+.aws/
+.vscode/
+.idea/
+.DS_Store

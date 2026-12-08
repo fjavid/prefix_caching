@@ -38,6 +38,9 @@ class BackendConfig:
     # measured against an empty cache. Prevents cross-case contamination, e.g.
     # unrelated_control followups hitting blocks left over from earlier cases.
     reset_cache_between_cases: bool = True
+    # Explicit KV pool size per GPU. None lets vLLM derive it from the overall
+    # gpu_memory_utilization budget; an explicit value takes precedence.
+    kv_cache_memory_bytes: Optional[int] = None
 
 
 @dataclass
@@ -57,6 +60,8 @@ class DatasetConfig:
     shard_index: int = 0
     num_shards: int = 1
     include_relations: Optional[List[str]] = None
+    # Vary execution order while keeping case selection and pair assignments fixed.
+    order_seed: Optional[int] = None
 
 
 @dataclass

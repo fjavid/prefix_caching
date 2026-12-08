@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
+import time
+from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
 from typing import List
@@ -13,17 +16,20 @@ from .case_builder import load_mutation_records, build_cases
 from .inference_runner import InferenceRunner
 from .vllm_backend import VLLMBackend
 from .sglang_backend import SGLangBackend
+from .run_metadata import capture_run_metadata
 
 
-def make_backend(cfg: BackendConfig):
+def make_backend(cfg: BackendConfig, population_telemetry=False):
     if cfg.backend_name == 'vllm':
         return VLLMBackend(
+            population_telemetry=population_telemetry,
             model_name=cfg.model_name,
             enable_prefix_caching=cfg.enable_prefix_caching,
             max_new_tokens=cfg.max_new_tokens,
             temperature=cfg.temperature,
             top_p=cfg.top_p,
             gpu_memory_utilization=cfg.gpu_memory_utilization,
+            kv_cache_memory_bytes=cfg.kv_cache_memory_bytes,
             trust_remote_code=cfg.trust_remote_code,
             use_async_ttft=cfg.use_async_ttft,
             max_model_len=cfg.max_model_len,
@@ -38,6 +44,7 @@ def make_backend(cfg: BackendConfig):
             temperature=cfg.temperature,
             top_p=cfg.top_p,
             gpu_memory_utilization=cfg.gpu_memory_utilization,
+            kv_cache_memory_bytes=cfg.kv_cache_memory_bytes,
             trust_remote_code=cfg.trust_remote_code,
             max_model_len=cfg.max_model_len,
             apply_chat_template=cfg.apply_chat_template,
@@ -63,12 +70,9 @@ def run_benchmark(config: BenchmarkConfig) -> List[Path]:
     Sequence:
       1. Start the backend once (one engine per cache_mode).
       2. Warm it up using cases from the FIRST layout task.
-      3. Reset the prefix cache after warmup.
-      4. For each layout task, reset the prefix cache and run its cases.
-         The per-case reset inside InferenceRunner.run_case still fires for
-         every (base, followup) pair within a task; the explicit reset here
-         is only an extra cleanup at the layout boundary.
-      5. Stop the backend.
+      3. Run each layout's cases. The runner checks a cache reset before every
+         measured pair, including the first pair after warmup or a new layout.
+      4. Stop the backend, including when a required reset fails.
 
     Each task gets its own output JSONL named via output.run_name_template.
     Returns the list of written paths in the order the tasks ran.
@@ -85,58 +89,67 @@ def run_benchmark(config: BenchmarkConfig) -> List[Path]:
     # BEFORE we pay the cost of spinning up the vLLM engine.
     task_cases = [(task, _load_cases_for_task(task, config.dataset))
                   for task in config.dataset.layout_tasks]
+    # Keep warmup prompts fixed when changing measured execution order.
+    first_task, warmup_cases = task_cases[0][0], list(task_cases[0][1])
+    if config.dataset.order_seed is not None:
+        random.Random(config.dataset.order_seed).shuffle(task_cases)
+        for _, cases in task_cases:
+            random.Random(config.dataset.order_seed).shuffle(cases)
+    provenance = capture_run_metadata(config)
+    provenance['layout_execution_order'] = [task.layout_name for task, _ in task_cases]
 
     backend = make_backend(config.backend)
     backend.start()
-    runner = InferenceRunner(
-        backend,
-        warmup_iters=config.backend.warmup_iters,
-        reset_cache_between_cases=config.backend.reset_cache_between_cases,
-    )
-
-    # ---- One-time engine warmup, reusing the first task's prompts. -----
-    first_task, first_cases = task_cases[0]
-    print(f"[benchmark] warmup using layout='{first_task.layout_name}' "
-          f"({len(first_cases)} cases available; running "
-          f"{runner.warmup_iters} warmup iters)")
-    runner.warmup(first_cases)
-    if config.backend.reset_cache_between_cases:
-        backend.reset_prefix_cache()
-
-    out_dir = Path(config.output.output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
     written: List[Path] = []
+    try:
+        runner = InferenceRunner(
+            backend,
+            warmup_iters=config.backend.warmup_iters,
+            reset_cache_between_cases=config.backend.reset_cache_between_cases,
+        )
 
-    for task, cases in task_cases:
-        run_name = config.output.run_name_template.format(layout=task.layout_name)
-        out_path = out_dir / f"{run_name}.jsonl"
-        summary_path = out_dir / f"{run_name}.summary.json"
+        # ---- One-time engine warmup, reusing the first task's prompts. -----
+        print(f"[benchmark] warmup using layout='{first_task.layout_name}' "
+              f"({len(warmup_cases)} cases available; running "
+              f"{runner.warmup_iters} warmup iters)")
+        runner.warmup(warmup_cases)
 
-        print(f"[benchmark] running layout='{task.layout_name}' "
-              f"({len(cases)} cases) -> {out_path.name}")
-        # Belt-and-braces: per-case reset already runs at the start of every
-        # run_case, but resetting once here guarantees the very first case of
-        # this layout starts with no residual blocks from the prior layout.
-        if config.backend.reset_cache_between_cases:
-            backend.reset_prefix_cache()
+        out_dir = Path(config.output.output_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
 
-        results = runner.run_cases(cases, do_warmup=False)
+        for task, cases in task_cases:
+            run_name = config.output.run_name_template.format(layout=task.layout_name)
+            out_path = out_dir / f"{run_name}.jsonl"
+            summary_path = out_dir / f"{run_name}.summary.json"
+            relation_counts = dict(Counter(case.relation for case in cases))
 
-        with out_path.open('w', encoding='utf-8') as f:
-            for res in results:
-                f.write(json.dumps(res.to_dict(), ensure_ascii=False) + '\n')
+            print(f"[benchmark] running layout='{task.layout_name}' "
+                  f"({len(cases)} cases, {relation_counts}) -> {out_path.name}")
+            measurement_start = time.perf_counter()
+            results = runner.run_cases(cases, do_warmup=False)
+            measurement_seconds = time.perf_counter() - measurement_start
 
-        summary = {
-            'num_cases': len(cases),
-            'layout_name': task.layout_name,
-            'mutation_jsonl_path': task.mutation_jsonl_path,
-            'backend': asdict(config.backend),
-            'output_path': str(out_path),
-        }
-        summary_path.write_text(json.dumps(summary, indent=2), encoding='utf-8')
-        written.append(out_path)
+            with out_path.open('w', encoding='utf-8') as f:
+                for res in results:
+                    f.write(json.dumps(res.to_dict(), ensure_ascii=False) + '\n')
 
-    backend.stop()
+            summary = {
+                'num_cases': len(cases),
+                'num_cases_by_relation': relation_counts,
+                # Includes reset, generation, overlap, and QA scoring; excludes
+                # engine startup, warmup, and writing the files below.
+                'measurement_wall_clock_seconds': measurement_seconds,
+                'layout_name': task.layout_name,
+                'mutation_jsonl_path': task.mutation_jsonl_path,
+                'backend': asdict(config.backend),
+                'dataset': asdict(config.dataset),
+                'provenance': provenance,
+                'output_path': str(out_path),
+            }
+            summary_path.write_text(json.dumps(summary, indent=2), encoding='utf-8')
+            written.append(out_path)
+    finally:
+        backend.stop()
     return written
 
 
@@ -152,7 +165,14 @@ def parse_args() -> BenchmarkConfig:
     p.add_argument('--max-new-tokens', type=int, default=64)
     p.add_argument('--temperature', type=float, default=0.0)
     p.add_argument('--top-p', type=float, default=1.0)
-    p.add_argument('--gpu-memory-utilization', type=float, default=0.85)
+    p.add_argument('--gpu-memory-utilization', type=float, default=0.85,
+                   help='Fraction of GPU memory budgeted for the whole executor, '
+                        'including weights/runtime/KV. Used to infer KV pool size '
+                        'only when --kv-cache-memory-bytes is omitted.')
+    p.add_argument('--kv-cache-memory-bytes', type=int, default=None,
+                   help='Explicit KV pool size per GPU in bytes, e.g. 2147483648 '
+                        'for 2 GiB. Takes precedence over --gpu-memory-utilization '
+                        'for KV sizing. Weights and runtime still need memory.')
     p.add_argument('--max-model-len', type=int, default=None,
                    help='Cap the engine context window. Required for models declaring '
                         'a very large window (Llama-3.1 declares 131072), which would '
@@ -178,7 +198,8 @@ def parse_args() -> BenchmarkConfig:
                    help='Warmup requests before the measured loop. Counted ONCE per engine.')
     p.add_argument('--reset-cache-between-cases', action='store_true', default=True,
                    help='Reset the prefix KV cache before every (base, followup) pair '
-                        '(default). Prevents cross-case contamination of unrelated_control.')
+                        'when caching is enabled (default). A failed or unsupported '
+                        'reset stops the run before the pair is measured.')
     p.add_argument('--no-reset-cache-between-cases', dest='reset_cache_between_cases',
                    action='store_false',
                    help='Disable per-case cache reset. Use only to reproduce the '
@@ -192,9 +213,17 @@ def parse_args() -> BenchmarkConfig:
     p.add_argument('--mutation-jsonls', nargs='+', required=True,
                    help='Mutation JSONL paths, one per layout, same order as --layouts.')
 
-    p.add_argument('--max-cases', type=int, default=None)
+    p.add_argument('--max-cases', type=int, default=None,
+                   help='Cap cases per layout and cache mode, balanced across available '
+                        'relations with deterministic sampling. Must fit at least one '
+                        'case per available relation. With sharding, sample within '
+                        'each relation in the shard. Omit to run all cases.')
     p.add_argument('--shard-index', type=int, default=0)
     p.add_argument('--num-shards', type=int, default=1)
+    p.add_argument('--order-seed', type=int, default=None,
+                   help='Shuffle layout and case execution order reproducibly. '
+                        'Does not change selected cases, pairing, or warmup prompts. '
+                        'Use the same seed for both cache modes of one repeat.')
     p.add_argument('--include-relations', nargs='*',
                    default=['exact_reuse', 'partial_reuse', 'unrelated_control'])
 
@@ -207,6 +236,10 @@ def parse_args() -> BenchmarkConfig:
                         "'rag_chunk_reorder_{layout}_cache_on'.")
 
     args = p.parse_args()
+    if not 0 < args.gpu_memory_utilization <= 1:
+        p.error('--gpu-memory-utilization must be in (0, 1].')
+    if args.kv_cache_memory_bytes is not None and args.kv_cache_memory_bytes <= 0:
+        p.error('--kv-cache-memory-bytes must be positive; omit it for automatic sizing.')
     if len(args.layouts) != len(args.mutation_jsonls):
         p.error(
             f"--layouts and --mutation-jsonls must have the same length "
@@ -233,6 +266,7 @@ def parse_args() -> BenchmarkConfig:
             temperature=args.temperature,
             top_p=args.top_p,
             gpu_memory_utilization=args.gpu_memory_utilization,
+            kv_cache_memory_bytes=args.kv_cache_memory_bytes,
             trust_remote_code=args.trust_remote_code,
             use_async_ttft=args.use_async_ttft,
             max_model_len=args.max_model_len,
@@ -247,6 +281,7 @@ def parse_args() -> BenchmarkConfig:
             shard_index=args.shard_index,
             num_shards=args.num_shards,
             include_relations=args.include_relations,
+            order_seed=args.order_seed,
         ),
         output=OutputConfig(
             output_dir=args.output_dir,
