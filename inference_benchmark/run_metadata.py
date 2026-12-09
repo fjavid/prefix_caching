@@ -84,6 +84,7 @@ def capture_run_metadata(config, repo_root=None):
         # nvidia-smi may list the whole node. Keep allocation/visibility alongside it.
         'allocation': {key: os.environ.get(key) for key in
                        ('SLURM_CLUSTER_NAME', 'SLURM_JOB_ID', 'SLURM_JOB_NODELIST',
+                        'SLURM_ARRAY_JOB_ID', 'SLURM_ARRAY_TASK_ID',
                         'SLURM_JOB_GPUS', 'CUDA_VISIBLE_DEVICES')},
         'case_selection_seed': 0, 'order_seed': config.dataset.order_seed,
     }

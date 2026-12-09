@@ -40,6 +40,180 @@ by Git, as are virtual environments, generated outputs, models/caches, temporary
 files and job logs. Research specifications and experiment task plans remain
 tracked. None of the ignored runtime assets are installed by `git pull`.
 
+## Mixed traffic and native concurrency study
+
+This separate path replays complete shuffled pools at concurrency 1/4/8/16,
+with cache off/on, `original`/`stable_first_blind`, and **2 GiB of total KV
+storage per GPU**. It does not impose active/retained memory quotas. Each array
+task owns one full pool and one GPU; `--array=0-63%4` permits four tasks at once.
+Client concurrency is an outstanding-request cap, not a physical batch size.
+The older pairwise and all-fit population commands below remain separate.
+
+**Current validation: CPU fixtures only.** No installed Alliance build or GPU
+pilot has been validated for this path. Complete the diagnostic and pilot below
+before submitting the 64-condition sweep. No GPU runtime estimate is measured
+yet; the analyzer derives a provisional estimate from a completed pilot.
+
+### Prepare frozen inputs on the login node
+
+Reuse the staged Llama weights and compatible environment. If either is absent,
+stage them with `prep_login.sh` before this procedure. Use a separate scratch
+root so preparation cannot overwrite the existing population inputs. The old
+1,000-row data default is insufficient: scan 30,000 source rows initially.
+Filtering can still leave too few usable or synonym-eligible bases; the builder
+fails instead of shrinking the study. If that happens, increase the scan and
+prepare a fresh pool directory.
+
+```bash
+export PROJECT_ROOT="$HOME/prefix_caching"  # set this to the actual checkout
+cd "$PROJECT_ROOT"
+export MODEL_TAG=Llama-3.1-8B-Instruct
+export SCRATCH_ROOT="$SCRATCH/prefix_caching_mixed"
+export VENV_DIR="$PROJECT_ROOT/.venv"       # or the existing staged environment
+export SBATCH_GRES=gpu:a100:1               # use Narval's accepted typed request
+export SBATCH_TIME=02:00:00                 # provisional pilot allocation only
+source pipeline_config.sh
+load_modules
+activate_venv
+export MIXED_ROOT="$SCRATCH_ROOT/$MODEL_TAG/mixed"
+
+SPLIT='train[:30000]' MAX_SAMPLES=30000 bash prepare_data.sh
+python -m prompt_mutation.build_mixed_pool \
+  --input-jsonl "$PROCESSED_DIR/rag_examples.jsonl" \
+  --tokenizer-path "$MODEL_PATH" --output-dir "$MIXED_ROOT/pools_v1" \
+  --num-bases 4000 --augmentation-counts 1000 2000 3000 4000 \
+  --mutation-seed 0 --order-seeds 0 1 2 --max-model-len 2048 --max-new-tokens 64
+export MIXED_MANIFEST="$MIXED_ROOT/pools_v1/manifest.json"
+```
+
+Inspect `manifest.json` selection/mutation counts and a stratified sample of
+the corresponding `requests.jsonl` query mutations, especially synonyms. There
+must be 4,000 bases in every pool, nested additions, and 5k/6k/7k/8k requests.
+Frozen requests contain exact chat-templated token IDs for both layouts.
+Do not regenerate or edit these files while jobs are queued/running.
+
+Prepare a separate 240-request pilot pool (120 bases and 120 variants). It uses
+the same token limits, layouts, and scheduling controls as the full study:
+
+```bash
+python -m prompt_mutation.build_mixed_pool \
+  --input-jsonl "$PROCESSED_DIR/rag_examples.jsonl" \
+  --tokenizer-path "$MODEL_PATH" --output-dir "$MIXED_ROOT/pilot_pool_v1" \
+  --num-bases 120 --augmentation-counts 120 --order-seeds 0
+python -m inference_benchmark.mixed_traffic_matrix freeze \
+  --manifest "$MIXED_ROOT/pilot_pool_v1/manifest.json" --model-name "$MODEL_PATH" \
+  --order-seed 0 --pilot --output-dir "$MIXED_ROOT/pilot_01"
+```
+
+`freeze` records the exact model/tokenizer metadata, runtime packages, Python
+version, and source hashes. Workers reject changes to those inputs before
+loading the model. Freeze only after syncing the final code and activating the
+same environment used on compute nodes. Local weight contents are not hashed;
+keep staged weights immutable. Use a fresh output directory for every attempt.
+
+### Run the pressure diagnostic in Slurm
+
+The diagnostic is deliberately ordered and **never alters the main shuffled
+traces**. It warms one prepared base, verifies an exact-repeat hit, streams
+distinct bases covering more than twice the reusable KV capacity, and revisits
+the anchor. Success requires allocation-driven block removals, lower cached
+tokens on revisit, no explicit removals/preemptions, and one initial reset.
+Shared boilerplate may still hit; success does not require zero cached tokens.
+
+```bash
+export PIPELINE_DIR="$PROJECT_ROOT"
+export MIXED_DIAGNOSTIC_OUTPUT="$MIXED_ROOT/diagnostic_01"
+mkdir -p "$MIXED_ROOT/logs"
+MIXED_DIAGNOSTIC=1 sbatch --account="$SLURM_ACCOUNT" \
+  --job-name=mixed-pressure --nodes=1 --ntasks=1 --cpus-per-task=8 \
+  --gres="$SBATCH_GRES" --mem="$SBATCH_MEM" --time="$SBATCH_TIME" \
+  --output="$MIXED_ROOT/logs/diagnostic-%j.out" \
+  --error="$MIXED_ROOT/logs/diagnostic-%j.err" --export=ALL submit_mixed_traffic.sh
+```
+
+After the job finishes, inspect `diagnostic.summary.json`, its raw
+`requests.diagnostic.jsonl`, `pressure.json`, and `pressure.samples.jsonl`.
+Require `status=complete`, a known warm hit, a smaller revisit hit count, and
+positive `allocation_evicted_blocks`. A miss by itself is not eviction evidence.
+If the installed build fails the source-contract check, review its native hooks
+before updating the fingerprints; do not bypass the check to run the sweep.
+
+### Run and analyze the small concurrency pilot
+
+```bash
+MIXED_CONDITIONS="$MIXED_ROOT/pilot_01/conditions.json" bash run_mixed_traffic.sh
+# After all 16 tasks finish, on the login node:
+python -m analysis.analyze_mixed_traffic \
+  --conditions "$MIXED_ROOT/pilot_01/conditions.json" \
+  --output "$MIXED_ROOT/pilot_01/analysis.json"
+```
+
+Require all 16 conditions complete, zero cache-off hit counts, one reset after
+warmup, correct block accounting, and final drained telemetry. Inspect
+`scheduler.max_running_requests`, scheduled-token/batch distributions,
+preemptions, sampled active/reusable bytes, and observed client concurrency.
+The analyzer reports requests/s and output tokens/s from complete pool makespan,
+TTFT and request-latency p50/p95/p99, generated lengths, cache-hit fractions,
+and the throughput/p95-TTFT frontier. TTFT/latency begin at submission and include
+engine queueing; offline-pool waiting is separate. Different GPU UUIDs are
+allowed; model/memory/driver class and code/runtime/model/tokenizer inputs must
+match. An incomplete analysis writes an explicit report and exits nonzero.
+
+Telemetry uses the native vLLM 0.20.0 sync or async scheduler, preserving the
+selected `async_scheduling` behavior, with allocation/removal counters and a
+0.1-second occupancy sampling interval plus reset/drain samples. The
+`0.20.0+computecanada` suffix is accepted, but critical native method AST hashes
+must match the reviewed upstream behavior. The observer changes no allocator,
+eviction, admission, or scheduling policy. CPU and KV offload are disabled.
+The telemetry path is inherited through a temporary environment variable at
+engine creation; it does not enter the compilation configuration hash.
+
+`observer_seconds`, `write_seconds`, and `observed_overhead_fraction` record
+counter/sample time and snapshot IO. They exclude wrapper dispatch/clock costs
+and the last small snapshot write, as stated in `overhead_note`. They are a
+partial instrumentation-cost measurement, not an A/B estimate of throughput
+perturbation. Review them on the actual GPU pilot before trusting small timing
+differences. Samples count each physical block once: active, inactive reusable,
+unused, or reserved; the native free queue is not a retained-cache measure.
+
+For this 16-condition pilot, `analysis.json` contains
+`runtime.estimated_full_sweep_gpu_hours` and an ideal four-GPU elapsed estimate.
+It extrapolates measured rates to 416,000 requests and includes 64 engine
+lifecycles. It excludes queue waits and is not an upper bound: longer pools,
+pressure, preemption, generation lengths, and startup variability may differ.
+Use the slowest condition's projected 8,000-request duration plus observed
+startup/shutdown and headroom to set the full job time limit. Do not substitute
+the older sequential-population timing reference for this pilot.
+
+### Freeze and submit the full sweep after the pilot passes
+
+Set `SBATCH_TIME` from the measured pilot, then:
+
+```bash
+python -m inference_benchmark.mixed_traffic_matrix freeze \
+  --manifest "$MIXED_MANIFEST" --model-name "$MODEL_PATH" --order-seed 0 \
+  --output-dir "$MIXED_ROOT/sweep_seed0_01"
+MIXED_CONDITIONS="$MIXED_ROOT/sweep_seed0_01/conditions.json" bash run_mixed_traffic.sh
+# After all 64 tasks finish:
+python -m analysis.analyze_mixed_traffic \
+  --conditions "$MIXED_ROOT/sweep_seed0_01/conditions.json" \
+  --output "$MIXED_ROOT/sweep_seed0_01/analysis.json"
+```
+
+Each `conditions/000` through `conditions/063` contains `summary.json`,
+completion-ordered `requests.mixed.jsonl` with submission indices, and pressure
+artifacts. Engine startup/warmup/reset are excluded from measured makespan.
+`condition_wall_clock_seconds` includes startup through shutdown for budgeting.
+Logs are `logs/<array_job_id>_<task_id>.out/.err`. Existing condition directories
+are never overwritten. For a failed attempt, freeze into a new run directory.
+The condition manifest fixes 64 unique cells; no task shards the cache history.
+
+Analyze each seed separately. The first sweep is preliminary; use the frozen
+seed-1 and seed-2 traces in new matrices for independent repeats before drawing
+conclusions about small differences. When copying artifacts off-cluster, copy
+the pools as well and pass `--manifest /local/pools_v1/manifest.json` to the
+analyzer; contents and hashes must remain identical.
+
 ## Model selection
 
 **One variable selects the model, and it namespaces everything.**

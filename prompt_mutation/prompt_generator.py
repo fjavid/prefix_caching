@@ -187,6 +187,15 @@ class AlgorithmicMeaningPreservingMutator(BaseMutator):
         if mutation_type == "typo":
             mutated.user_query = self._inject_typo(mutated.user_query)
             changed_field = "user_query"
+        elif mutation_type == "query_formatting":
+            # Change internal whitespace: both prompt layouts strip outer space.
+            match = re.search(r"(?<=\S)\s+(?=\S)", mutated.user_query)
+            if match is None:
+                raise ValueError("query_formatting requires at least two query words.")
+            whitespace = "\n" if match.group() != "\n" else "  "
+            mutated.user_query = (mutated.user_query[:match.start()] + whitespace
+                                  + mutated.user_query[match.end():])
+            changed_field = "user_query"
         elif mutation_type == "formatting":
             mutated.output_instruction = f"### Output Requirements ###\n- {mutated.output_instruction}"
             changed_field = "output_instruction"

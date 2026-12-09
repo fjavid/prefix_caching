@@ -35,6 +35,13 @@ def make_backend(cfg: BackendConfig, population_telemetry=False):
             max_model_len=cfg.max_model_len,
             apply_chat_template=cfg.apply_chat_template,
             tokenizer_path=cfg.tokenizer_path,
+            max_num_seqs=cfg.max_num_seqs,
+            max_num_batched_tokens=cfg.max_num_batched_tokens,
+            enable_chunked_prefill=cfg.enable_chunked_prefill,
+            async_scheduling=cfg.async_scheduling,
+            dtype=cfg.dtype,
+            kv_cache_dtype=cfg.kv_cache_dtype,
+            mixed_telemetry_path=cfg.mixed_telemetry_path,
         )
     if cfg.backend_name == 'sglang':
         return SGLangBackend(

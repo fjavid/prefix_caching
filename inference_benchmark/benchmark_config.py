@@ -41,6 +41,15 @@ class BackendConfig:
     # Explicit KV pool size per GPU. None lets vLLM derive it from the overall
     # gpu_memory_utilization budget; an explicit value takes precedence.
     kv_cache_memory_bytes: Optional[int] = None
+    # Optional vLLM controls. None preserves the older protocols' engine defaults.
+    max_num_seqs: Optional[int] = None
+    max_num_batched_tokens: Optional[int] = None
+    enable_chunked_prefill: Optional[bool] = None
+    async_scheduling: Optional[bool] = None
+    dtype: Optional[str] = None
+    kv_cache_dtype: Optional[str] = None
+    # Separate protocol only; no instrumentation in pairwise/population runs.
+    mixed_telemetry_path: Optional[str] = None
 
 
 @dataclass

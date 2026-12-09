@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import inspect
+import os
 import time
 import uuid
 from typing import Any, Dict, Optional
@@ -71,9 +73,20 @@ class VLLMBackend(BackendBase):
     through to vLLM as-is.
     """
 
-    def __init__(self, *args, population_telemetry=False, **kwargs) -> None:
+    def __init__(self, *args, population_telemetry=False, max_num_seqs=None,
+                 max_num_batched_tokens=None, enable_chunked_prefill=None,
+                 async_scheduling=None, dtype=None, kv_cache_dtype=None,
+                 mixed_telemetry_path=None, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.population_telemetry = population_telemetry
+        self.mixed_telemetry_path = mixed_telemetry_path
+        self.engine_options = {key: value for key, value in {
+            'max_num_seqs': max_num_seqs,
+            'max_num_batched_tokens': max_num_batched_tokens,
+            'enable_chunked_prefill': enable_chunked_prefill,
+            'async_scheduling': async_scheduling,
+            'dtype': dtype, 'kv_cache_dtype': kv_cache_dtype,
+        }.items() if value is not None}
         self.llm = None
         self.async_engine = None
         self.sampling_params = None
@@ -111,13 +124,37 @@ class VLLMBackend(BackendBase):
                 kwargs['kv_cache_memory_bytes'] = self.kv_cache_memory_bytes
             if self.population_telemetry:
                 kwargs['worker_extension_cls'] = __name__ + '.PopulationWorkerExtension'
+            kwargs.update(self.engine_options)
+            if self.mixed_telemetry_path:
+                from .mixed_telemetry import validate_native_contract
+                validate_native_contract()  # Fail before model loading on unsupported builds.
+                if 'scheduler_cls' not in field_names:
+                    raise RuntimeError('vLLM build lacks the scheduler_cls contract.')
+                scheduler = ('ObservedAsyncScheduler' if self.engine_options['async_scheduling']
+                             else 'ObservedScheduler')
+                kwargs['scheduler_cls'] = 'inference_benchmark.mixed_scheduler.' + scheduler
+                kwargs['cpu_offload_gb'] = 0
+                kwargs['kv_offloading_size'] = None
             # quiet per-request logging
             if 'disable_log_requests' in field_names:
                 kwargs['disable_log_requests'] = True   # vLLM < 0.10
             elif 'enable_log_requests' in field_names:
                 kwargs['enable_log_requests'] = False   # vLLM >= 0.10 (renamed + inverted)
             engine_args = AsyncEngineArgs(**kwargs)
-            self.async_engine = AsyncLLMEngine.from_engine_args(engine_args)
+            if self.mixed_telemetry_path:
+                # additional_config participates in vLLM's compilation hash.
+                # A unique output path there would recompile every condition.
+                previous = os.environ.get('PREFIX_STUDY_TELEMETRY_PATH')
+                os.environ['PREFIX_STUDY_TELEMETRY_PATH'] = self.mixed_telemetry_path
+                try:
+                    self.async_engine = AsyncLLMEngine.from_engine_args(engine_args)
+                finally:
+                    if previous is None:
+                        os.environ.pop('PREFIX_STUDY_TELEMETRY_PATH')
+                    else:
+                        os.environ['PREFIX_STUDY_TELEMETRY_PATH'] = previous
+            else:
+                self.async_engine = AsyncLLMEngine.from_engine_args(engine_args)
             self._loop = asyncio.new_event_loop()
         else:
             from vllm import LLM
@@ -133,6 +170,7 @@ class VLLMBackend(BackendBase):
                 llm_kwargs['kv_cache_memory_bytes'] = self.kv_cache_memory_bytes
             if self.population_telemetry:
                 llm_kwargs['worker_extension_cls'] = __name__ + '.PopulationWorkerExtension'
+            llm_kwargs.update(self.engine_options)
             self.llm = LLM(**llm_kwargs)
         self._load_chat_tokenizer()
         self._discover_reset_prefix_cache()
@@ -186,16 +224,34 @@ class VLLMBackend(BackendBase):
         )
 
     def stop(self) -> None:
-        if self._loop is not None:
-            try:
+        # The V1 engine cancels its output handler during shutdown. Its event
+        # loop must still be open, including when the engine destructor runs.
+        try:
+            if self.async_engine is not None:
+                shutdown = getattr(self.async_engine, 'shutdown', None)
+                if callable(shutdown):
+                    result = shutdown()
+                    if inspect.isawaitable(result):
+                        self._loop.run_until_complete(result)
+                del shutdown
+                self._reset_prefix_cache_fn = None
+                self.async_engine = None
+            if self._loop is not None and not self._loop.is_closed():
+                pending = asyncio.all_tasks(self._loop)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    self._loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                self._loop.run_until_complete(self._loop.shutdown_asyncgens())
+        finally:
+            if self._loop is not None and not self._loop.is_closed():
                 self._loop.close()
-            except Exception:
-                pass
             self._loop = None
-        self.async_engine = None
-        self.llm = None
-        self.sampling_params = None
-        self._started = False
+            self._reset_prefix_cache_fn = None
+            self.async_engine = None
+            self.llm = None
+            self.sampling_params = None
+            self._started = False
 
     def generate(self, prompt: str, request_id: Optional[str] = None) -> GenerationResult:
         if not self._started or self.sampling_params is None:
@@ -230,6 +286,18 @@ class VLLMBackend(BackendBase):
             return self._generate_async(prompt, request_id)
         return self._generate_offline(prompt, request_id)
 
+    async def generate_token_ids_async(self, token_ids, request_id) -> GenerationResult:
+        """Submit frozen IDs concurrently on the backend's shared event loop."""
+        if not self._started or not self.use_async_ttft or self.async_engine is None:
+            raise RuntimeError('Concurrent generation requires a started async backend.')
+        if asyncio.get_running_loop() is not self._loop:
+            raise RuntimeError('Concurrent requests must use the backend event loop.')
+        return await self._run_one_request({'prompt_token_ids': list(token_ids)}, request_id)
+
+    def run_async(self, coroutine):
+        """Drive one full async workload, rather than one loop run per request."""
+        return self._loop.run_until_complete(coroutine)
+
     def _generate_offline(self, prompt: str, request_id: Optional[str]) -> GenerationResult:
         t0 = time.perf_counter()
         outputs = self.llm.generate([prompt], self.sampling_params)
@@ -259,6 +327,7 @@ class VLLMBackend(BackendBase):
     async def _run_one_request(self, prompt: str, request_id: str) -> GenerationResult:
         t0 = time.perf_counter()
         ttft: Optional[float] = None
+        first_token_at = None
         last_output = None
         prev_token_count = 0
         async for request_output in self.async_engine.generate(
@@ -269,15 +338,19 @@ class VLLMBackend(BackendBase):
             if ttft is None and request_output.outputs:
                 cur_tokens = len(request_output.outputs[0].token_ids or [])
                 if cur_tokens > prev_token_count:
-                    ttft = time.perf_counter() - t0
+                    first_token_at = time.perf_counter()
+                    ttft = first_token_at - t0
                 prev_token_count = cur_tokens
             last_output = request_output
-        wall_clock = time.perf_counter() - t0
+        completed_at = time.perf_counter()
+        wall_clock = completed_at - t0
+        timing = {'submitted_at': t0, 'first_token_at': first_token_at,
+                  'completed_at': completed_at, 'clock': 'time.perf_counter'}
 
         if last_output is None or not last_output.outputs:
             return GenerationResult(
                 text='', ttft_seconds=ttft, wall_clock_seconds=wall_clock,
-                raw={'request_id': request_id, 'mode': 'async', 'empty': True},
+                raw={'request_id': request_id, 'mode': 'async', 'empty': True, **timing},
             )
         text = last_output.outputs[0].text
         prompt_tokens = (
@@ -291,7 +364,7 @@ class VLLMBackend(BackendBase):
             wall_clock_seconds=wall_clock,
             prompt_tokens=prompt_tokens,
             output_tokens=output_tokens,
-            raw={'request_id': request_id, 'mode': 'async'},
+            raw={'request_id': request_id, 'mode': 'async', **timing},
             num_cached_tokens=getattr(last_output, 'num_cached_tokens', None),
         )
 
