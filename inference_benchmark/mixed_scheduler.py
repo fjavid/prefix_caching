@@ -26,6 +26,7 @@ class ObservedScheduler(Scheduler):
         super()._preempt_request(request, timestamp)
         if self.pressure.measuring:
             self.pressure.counters['preemptions'] += 1
+            self.pressure.publish_live()
 
     def reset_prefix_cache(self, reset_running_requests=False, reset_connector=False):
         result = super().reset_prefix_cache(reset_running_requests, reset_connector)
@@ -35,11 +36,17 @@ class ObservedScheduler(Scheduler):
 
     def update_from_output(self, scheduler_output, model_runner_output):
         result = super().update_from_output(scheduler_output, model_runner_output)
-        # Publish the final snapshot before the engine can deliver the last
-        # completion to the client. No scheduler RPC or polling race is needed.
+        # Zero requests is a useful occupancy sample, but async model outputs
+        # may still be queued. Publish only when the engine shuts down.
         drained = self.get_num_unfinished_requests() == 0
-        self.pressure.sample(self, force=drained, complete=drained)
+        self.pressure.sample(self, force=drained)
         return result
+
+    def shutdown(self):
+        try:
+            self.pressure.finalize(self)
+        finally:
+            super().shutdown()
 
 
 class ObservedAsyncScheduler(ObservedScheduler, AsyncScheduler):

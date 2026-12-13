@@ -19,7 +19,7 @@ class DiagnosticBackend:
     def __init__(self, config):
         self._tokenizer = CharacterTokenizer()
         self.pool = NativePoolStub(32)
-        self.scheduler = SimpleNamespace(running=[], waiting=[])
+        self.scheduler = SimpleNamespace(running=[], waiting=[], get_num_unfinished_requests=lambda: 0)
         self.observer = PressureObserver(self.pool, config.mixed_telemetry_path, {'vllm_version': 'stub'})
         self.resets = 0
 
@@ -27,7 +27,7 @@ class DiagnosticBackend:
         pass
 
     def stop(self):
-        pass
+        self.observer.finalize(self.scheduler)
 
     def prompt_token_ids(self, prompt):
         return self._tokenizer.encode(prompt)
@@ -64,7 +64,7 @@ class DiagnosticBackend:
             self.pool.retain(block, key)
         self.observer.scheduled(self.scheduler, SimpleNamespace(
             total_num_scheduled_tokens=len(tokens) - hits, num_scheduled_tokens={request_id: len(tokens) - hits}))
-        self.observer.sample(self.scheduler, force=True, complete=True)
+        self.observer.sample(self.scheduler, force=True)
         end = time.perf_counter()
         return GenerationResult(text='answer', ttft_seconds=end - start, wall_clock_seconds=end - start,
                                 prompt_tokens=len(tokens), output_tokens=1, num_cached_tokens=hits,

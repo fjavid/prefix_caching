@@ -24,11 +24,99 @@ from .mixed_telemetry import read_pressure
 
 
 KV_BUDGET_BYTES = 2 * 1024**3
-CONCURRENCY_CAPS = (1, 4, 8, 16)
+CONCURRENCY_CAPS = (1, 4, 8, 16, 32, 64)
 WARMUP_PROMPTS = (
     'Warmup calibration only. Reply with the word ready.',
     'Warmup calibration only. Reply with the word finished.',
 )
+PROGRESS_INTERVAL_SECONDS = 30.0
+PROGRESS_WINDOW_SECONDS = 60.0
+
+
+def progress_rates(events, duration):
+    def p95(key):
+        values = sorted(event['result'][key] for event in events)
+        if not values:
+            return None
+        position = (len(values) - 1) * 0.95
+        lower = math.floor(position)
+        upper = math.ceil(position)
+        return values[lower] + (values[upper] - values[lower]) * (position - lower)
+    return {'completed_requests': len(events),
+            'requests_per_second': len(events) / duration if duration else 0,
+            'output_tokens_per_second': sum(e['result']['output_tokens'] for e in events) / duration if duration else 0,
+            'ttft_p95_seconds': p95('ttft_seconds'),
+            'latency_p95_seconds': p95('wall_clock_seconds')}
+
+
+class LiveProgress:
+    """In-memory completion state; only the timer writes compact partial output."""
+
+    def __init__(self, path, condition, manifest_sha256, total_requests, started_at):
+        self.path = Path(path)
+        self.condition = condition
+        self.manifest_sha256 = manifest_sha256
+        self.total_requests = total_requests
+        self.started_at = started_at
+        self.events = []
+        self.windows = []
+        self.pressure = None
+        self.window_preemptions = 0
+        self.last_completed_preemptions = 0
+        self.write_seconds = 0.0
+
+    def record(self, event):
+        self.events.append(event)
+        self.last_completed_preemptions = self.preemptions()
+
+    def preemptions(self):
+        return self.pressure['counters']['preemptions'] if self.pressure else 0
+
+    def publish(self, now, status='running'):
+        start = time.perf_counter()
+        pressure_path = self.path.parent / 'pressure.live.json'
+        if pressure_path.exists():
+            self.pressure = json.loads(pressure_path.read_text())
+        elapsed = now - self.started_at
+        last = self.events[-1]['timing']['completed_at'] if self.events else None
+        while (len(self.windows) + 1) * PROGRESS_WINDOW_SECONDS <= elapsed:
+            lower = len(self.windows) * PROGRESS_WINDOW_SECONDS
+            upper = lower + PROGRESS_WINDOW_SECONDS
+            events = [e for e in self.events
+                      if lower <= e['timing']['completed_at'] - self.started_at < upper]
+            self.windows.append({'started_elapsed_seconds': lower, 'end_elapsed_seconds': upper,
+                                 **progress_rates(events, PROGRESS_WINDOW_SECONDS),
+                                 'preemptions_delta': self.preemptions() - self.window_preemptions,
+                                 'pressure_updated_at': self.pressure['updated_at'] if self.pressure else None})
+            self.window_preemptions = self.preemptions()
+        rolling = [e for e in self.events if e['timing']['completed_at'] > now - PROGRESS_WINDOW_SECONDS]
+        data = {'schema_version': 1, 'partial': True, 'status': status,
+                'condition': self.condition, 'manifest_sha256': self.manifest_sha256,
+                'clock': 'time.perf_counter', 'started_at': self.started_at,
+                'updated_at': now, 'last_completed_at': last,
+                'last_completed_elapsed_seconds': last - self.started_at if last is not None else None,
+                'elapsed_seconds': elapsed, 'completed_requests': len(self.events),
+                'total_requests': self.total_requests,
+                'prompt_tokens': sum(e['prompt_tokens'] for e in self.events),
+                'output_tokens': sum(e['result']['output_tokens'] for e in self.events),
+                'cached_prompt_tokens': sum(e['result']['num_cached_tokens'] for e in self.events),
+                'rolling_window_seconds': PROGRESS_WINDOW_SECONDS,
+                'rolling': progress_rates(rolling, min(elapsed, PROGRESS_WINDOW_SECONDS)),
+                'windows': self.windows, 'pressure': self.pressure,
+                'last_completed_preemptions': self.last_completed_preemptions,
+                'preemptions_since_last_completion': self.preemptions() - self.last_completed_preemptions,
+                'progress_write_seconds': self.write_seconds,
+                'window_note': 'Completion-based windows; preemption counters use the latest native-hook snapshot, '
+                               'published at most once per 30 seconds. Inspect pressure_updated_at for freshness.'}
+        temporary = self.path.with_suffix('.tmp')
+        temporary.write_text(json.dumps(data) + '\n')
+        temporary.replace(self.path)
+        self.write_seconds += time.perf_counter() - start
+
+    async def tick(self):
+        while True:
+            await asyncio.sleep(PROGRESS_INTERVAL_SECONDS)
+            self.publish(time.perf_counter())
 
 
 def load_trace(manifest_path, pool_size, layout, order_seed):
@@ -106,13 +194,16 @@ def check_result(result, tokens, cache_on, max_new_tokens):
         raise ValueError('Missing or inconsistent streaming timestamps.')
 
 
-async def replay_trace(backend, rows, layout, concurrency, output_stream):
+async def replay_trace(backend, rows, layout, concurrency, output_stream, progress_context=None):
     """Run at most ``concurrency`` coroutines, refilling slots in trace order."""
     indexed = iter(enumerate(rows))
     results = []
     in_flight = 0
     peak_in_flight = 0
     started_at = time.perf_counter()
+    progress = LiveProgress(*progress_context, len(rows), started_at) if progress_context else None
+    if progress:
+        progress.publish(started_at)
 
     async def worker():
         nonlocal in_flight, peak_in_flight
@@ -141,21 +232,36 @@ async def replay_trace(backend, rows, layout, concurrency, output_stream):
             # submission order even when later requests finish first.
             output_stream.write(json.dumps(measured, sort_keys=True) + '\n')
             results.append(measured)
+            if progress:
+                progress.record(measured)
 
     tasks = [asyncio.create_task(worker()) for _ in range(min(concurrency, len(rows)))]
+    ticker = asyncio.create_task(progress.tick()) if progress else None
+    workers = asyncio.gather(*tasks)
     try:
-        await asyncio.gather(*tasks)
+        if ticker:
+            done, _ = await asyncio.wait((workers, ticker), return_when=asyncio.FIRST_COMPLETED)
+            if ticker in done:
+                await ticker
+        await workers
     finally:
+        if ticker:
+            ticker.cancel()
+            await asyncio.gather(ticker, return_exceptions=True)
         for task in tasks:
             if not task.done():
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(workers, return_exceptions=True)
     completed_at = time.perf_counter()
     output_stream.flush()
+    if progress:
+        progress.publish(completed_at, status='replay_complete')
     return results, {
         'started_at': started_at, 'completed_at': completed_at,
         'makespan_seconds': completed_at - started_at,
         'peak_client_in_flight': peak_in_flight,
+        'progress_write_seconds': progress.write_seconds if progress else 0,
     }
 
 
@@ -221,34 +327,48 @@ def run_mixed_condition(manifest_path, pool_size, layout, order_seed, concurrenc
     backend = make_backend(backend_config, population_telemetry=True)
     condition_started_at = time.perf_counter()
     try:
-        backend.start()
-        summary['engine_startup_seconds'] = time.perf_counter() - condition_started_at
-        check_tokenizer(manifest, backend)
-        capacity = backend.cache_capacity()
-        if (capacity['max_model_len'] != backend_config.max_model_len
-                or not (0 <= KV_BUDGET_BYTES - capacity['allocated_bytes'] < capacity['bytes_per_block'])):
-            raise ValueError('Allocated KV pool does not match the requested 2 GiB budget after block rounding.')
-        summary['capacity'] = capacity
-        frozen_hashes = {row['layouts'][layout]['prompt_token_sha256'] for row in rows}
-        warmup_hashes = []
-        for i, text in enumerate(WARMUP_PROMPTS):
-            tokens = backend.prompt_token_ids(text)
-            token_hash = content_hash(tokens)
-            if token_hash in frozen_hashes:
-                raise ValueError('Warmup must be disjoint from the measured trace.')
-            backend.generate_token_ids(tokens, request_id=f'warmup::{i}')
-            warmup_hashes.append(token_hash)
-        summary['warmup_token_sha256'] = warmup_hashes
-        if not backend.reset_prefix_cache():
-            raise RuntimeError('Prefix-cache reset failed before the mixed condition.')
-        summary['evidence']['cache_reset_succeeded'] = True
-        with results_path.open('x') as stream:
-            measured, timing = backend.run_async(replay_trace(backend, rows, layout, concurrency, stream))
-        if (len(measured) != pool_size
-                or [r['request_id'] for r in sorted(measured, key=lambda r: r['event_index'])]
-                != trace['request_ids']):
-            raise ValueError('Measured requests do not cover the complete frozen trace.')
-        summary.update(timing, num_requests=len(measured))
+        try:
+            backend.start()
+            summary['engine_startup_seconds'] = time.perf_counter() - condition_started_at
+            check_tokenizer(manifest, backend)
+            capacity = backend.cache_capacity()
+            if (capacity['max_model_len'] != backend_config.max_model_len
+                    or not (0 <= KV_BUDGET_BYTES - capacity['allocated_bytes'] < capacity['bytes_per_block'])):
+                raise ValueError('Allocated KV pool does not match the requested 2 GiB budget after block rounding.')
+            summary['capacity'] = capacity
+            frozen_hashes = {row['layouts'][layout]['prompt_token_sha256'] for row in rows}
+            warmup_hashes = []
+            for i, text in enumerate(WARMUP_PROMPTS):
+                tokens = backend.prompt_token_ids(text)
+                token_hash = content_hash(tokens)
+                if token_hash in frozen_hashes:
+                    raise ValueError('Warmup must be disjoint from the measured trace.')
+                backend.generate_token_ids(tokens, request_id=f'warmup::{i}')
+                warmup_hashes.append(token_hash)
+            summary['warmup_token_sha256'] = warmup_hashes
+            if not backend.reset_prefix_cache():
+                raise RuntimeError('Prefix-cache reset failed before the mixed condition.')
+            summary['evidence']['cache_reset_succeeded'] = True
+            with results_path.open('x') as stream:
+                measured, timing = backend.run_async(replay_trace(
+                    backend, rows, layout, concurrency, stream,
+                    (output_dir / 'progress.json', condition, summary['manifest_sha256'])))
+            if (len(measured) != pool_size
+                    or [r['request_id'] for r in sorted(measured, key=lambda r: r['event_index'])]
+                    != trace['request_ids']):
+                raise ValueError('Measured requests do not cover the complete frozen trace.')
+            summary.update(timing, num_requests=len(measured))
+        finally:
+            shutdown_started_at = time.perf_counter()
+            try:
+                backend.stop()
+            except Exception as error:
+                summary['status'] = 'failed'
+                summary['shutdown_error'] = f'{type(error).__name__}: {error}'
+                raise
+            finally:
+                summary['engine_shutdown_seconds'] = time.perf_counter() - shutdown_started_at
+                summary['condition_wall_clock_seconds'] = time.perf_counter() - condition_started_at
         pressure = read_pressure(backend_config.mixed_telemetry_path, capacity,
                                  timing['started_at'], timing['completed_at'])
         if pressure['flushed_at'] < max(r['timing']['submitted_at'] for r in measured):
@@ -274,17 +394,7 @@ def run_mixed_condition(manifest_path, pool_size, layout, order_seed, concurrenc
         summary['error'] = f'{type(error).__name__}: {error}'
         raise
     finally:
-        shutdown_started_at = time.perf_counter()
-        try:
-            backend.stop()
-        except Exception as error:
-            summary['status'] = 'failed'
-            summary['shutdown_error'] = f'{type(error).__name__}: {error}'
-            raise
-        finally:
-            summary['engine_shutdown_seconds'] = time.perf_counter() - shutdown_started_at
-            summary['condition_wall_clock_seconds'] = time.perf_counter() - condition_started_at
-            summary_path.write_text(json.dumps(summary, indent=2) + '\n')
+        summary_path.write_text(json.dumps(summary, indent=2) + '\n')
     return summary_path
 
 

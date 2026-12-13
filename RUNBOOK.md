@@ -8,7 +8,7 @@ covers order of operations, node placement, and per-model settings.
 Alliance Canada remains an execution target. Google Cloud with one A100 is an
 option for runs that fit, but the VM is currently unavailable and the portable
 launcher is deferred. The commands below use Alliance's existing SLURM path.
-No 8B pilot or full-run result has yet been verified in this checkout.
+The 8B mixed-traffic pilot passed on Narval; full-run results remain pending.
 
 ## Execution model
 
@@ -42,17 +42,30 @@ tracked. None of the ignored runtime assets are installed by `git pull`.
 
 ## Mixed traffic and native concurrency study
 
-This separate path replays complete shuffled pools at concurrency 1/4/8/16,
+This separate path replays complete shuffled pools at concurrency 1/4/8/16/32/64,
 with cache off/on, `original`/`stable_first_blind`, and **2 GiB of total KV
 storage per GPU**. It does not impose active/retained memory quotas. Each array
-task owns one full pool and one GPU; `--array=0-63%4` permits four tasks at once.
+task owns one full pool and one GPU; `--array=0-95%8` permits eight tasks at once.
+Set `MIXED_MAX_PARALLEL=6` to use six; the launcher records the actual limit.
 Client concurrency is an outstanding-request cap, not a physical batch size.
 The older pairwise and all-fit population commands below remain separate.
 
-**Current validation: CPU fixtures only.** No installed Alliance build or GPU
-pilot has been validated for this path. Complete the diagnostic and pilot below
-before submitting the 64-condition sweep. No GPU runtime estimate is measured
-yet; the analyzer derives a provisional estimate from a completed pilot.
+**Validation:** the installed vLLM source checks and 2 GiB GPU pressure
+diagnostic passed on Narval (job `11897698`). Pilot `11898500` and analysis
+`11898694` completed: all 16 original four-cap conditions were valid, with
+allocation-driven eviction in every cache-on condition and no preemptions.
+The expanded six-cap implementation passes all 79 CPU tests locally and on
+Narval, and fresh Claude review found no blockers. GPU smoke `11924410` passed
+both C32/C64 cases (240 requests each), including final telemetry validation.
+For shell-based CPU fixtures on Narval, remove inherited `BASH_ENV`, exported
+`BASH_FUNC_*` functions, and task-specific pipeline environment overrides from
+the test subprocess so their module/launcher stubs remain in control.
+
+Current run: array `11924637` under `mixed/sweep_seed0_01`, 96 conditions,
+eight simultaneous GPU tasks, two-hour task limit. CPU analysis `11924665`
+uses `afterany:11924637`. Existing inputs are frozen; reuse them for this run.
+Changes are uncommitted on Narval for the user to push. Committing unchanged
+source bytes preserves the frozen source identity; editing them does not.
 
 ### Prepare frozen inputs on the login node
 
@@ -65,13 +78,13 @@ fails instead of shrinking the study. If that happens, increase the scan and
 prepare a fresh pool directory.
 
 ```bash
-export PROJECT_ROOT="$HOME/prefix_caching"  # set this to the actual checkout
+export PROJECT_ROOT="$HOME/work/prefix_caching"  # set this to the actual checkout
 cd "$PROJECT_ROOT"
 export MODEL_TAG=Llama-3.1-8B-Instruct
 export SCRATCH_ROOT="$SCRATCH/prefix_caching_mixed"
 export VENV_DIR="$PROJECT_ROOT/.venv"       # or the existing staged environment
-export SBATCH_GRES=gpu:a100:1               # use Narval's accepted typed request
-export SBATCH_TIME=02:00:00                 # provisional pilot allocation only
+export SBATCH_GRES=gpu:1                    # accepted Narval request
+export SBATCH_TIME=02:00:00                 # finite per-condition allocation
 source pipeline_config.sh
 load_modules
 activate_venv
@@ -142,13 +155,13 @@ before updating the fingerprints; do not bypass the check to run the sweep.
 
 ```bash
 MIXED_CONDITIONS="$MIXED_ROOT/pilot_01/conditions.json" bash run_mixed_traffic.sh
-# After all 16 tasks finish, on the login node:
+# After all 24 tasks finish (new six-cap pilot), on the login node:
 python -m analysis.analyze_mixed_traffic \
   --conditions "$MIXED_ROOT/pilot_01/conditions.json" \
   --output "$MIXED_ROOT/pilot_01/analysis.json"
 ```
 
-Require all 16 conditions complete, zero cache-off hit counts, one reset after
+Require all conditions complete, zero cache-off hit counts, one reset after
 warmup, correct block accounting, and final drained telemetry. Inspect
 `scheduler.max_running_requests`, scheduled-token/batch distributions,
 preemptions, sampled active/reusable bytes, and observed client concurrency.
@@ -166,20 +179,30 @@ selected `async_scheduling` behavior, with allocation/removal counters and a
 must match the reviewed upstream behavior. The observer changes no allocator,
 eviction, admission, or scheduling policy. CPU and KV offload are disabled.
 The telemetry path is inherited through a temporary environment variable at
-engine creation; it does not enter the compilation configuration hash.
+engine creation; it does not enter the compilation configuration hash. Samples
+stay in memory while requests run and are written once during scheduler
+shutdown, after pending native async outputs drain. Both runners stop and join
+the engine before reading these artifacts. Mixed runs allow up to 60 seconds
+for shutdown; this is outside measured request makespan.
 
-`observer_seconds`, `write_seconds`, and `observed_overhead_fraction` record
-counter/sample time and snapshot IO. They exclude wrapper dispatch/clock costs
-and the last small snapshot write, as stated in `overhead_note`. They are a
-partial instrumentation-cost measurement, not an A/B estimate of throughput
-perturbation. Review them on the actual GPU pilot before trusting small timing
-differences. Samples count each physical block once: active, inactive reusable,
-unused, or reserved; the native free queue is not a retained-cache measure.
+`observer_seconds` records counter/sample CPU time, including boundary samples.
+`live_write_seconds` records compact snapshot IO and is included in
+`observed_overhead_fraction`. `write_seconds` records final sample
+serialization/IO after request timing and is excluded from that fraction.
+Wrapper dispatch/clock costs and the final metadata write are excluded, as
+stated in `overhead_note`. This is a partial instrumentation-cost measurement,
+not an A/B estimate of throughput perturbation. Review it on the actual GPU
+pilot before trusting small timing differences. Samples count each physical
+block once: active, inactive reusable, unused, or reserved; the native free
+queue is not a retained-cache measure.
 
-For this 16-condition pilot, `analysis.json` contains
-`runtime.estimated_full_sweep_gpu_hours` and an ideal four-GPU elapsed estimate.
-It extrapolates measured rates to 416,000 requests and includes 64 engine
-lifecycles. It excludes queue waits and is not an upper bound: longer pools,
+The runtime report uses `runtime.estimated_covered_sweep_gpu_hours`,
+`ideal_elapsed_hours`, `covered_concurrency_caps`, and `projection_scope`.
+It projects only measured caps and uses the recorded parallel-job limit.
+The historical 16-condition pilot covers 64 conditions / 416,000 requests and
+projects 24.23 GPU-hours; it cannot estimate the additional 32/64 conditions.
+A complete six-cap pilot covers 96 conditions / 624,000 requests. Estimates
+exclude queue waits and are not upper bounds: longer pools,
 pressure, preemption, generation lengths, and startup variability may differ.
 Use the slowest condition's projected 8,000-request duration plus observed
 startup/shutdown and headroom to set the full job time limit. Do not substitute
@@ -194,19 +217,53 @@ python -m inference_benchmark.mixed_traffic_matrix freeze \
   --manifest "$MIXED_MANIFEST" --model-name "$MODEL_PATH" --order-seed 0 \
   --output-dir "$MIXED_ROOT/sweep_seed0_01"
 MIXED_CONDITIONS="$MIXED_ROOT/sweep_seed0_01/conditions.json" bash run_mixed_traffic.sh
-# After all 64 tasks finish:
+# After all 96 tasks finish (or while checking partial results):
 python -m analysis.analyze_mixed_traffic \
   --conditions "$MIXED_ROOT/sweep_seed0_01/conditions.json" \
   --output "$MIXED_ROOT/sweep_seed0_01/analysis.json"
 ```
 
-Each `conditions/000` through `conditions/063` contains `summary.json`,
+Each `conditions/000` through `conditions/095` contains `summary.json`,
 completion-ordered `requests.mixed.jsonl` with submission indices, and pressure
 artifacts. Engine startup/warmup/reset are excluded from measured makespan.
 `condition_wall_clock_seconds` includes startup through shutdown for budgeting.
 Logs are `logs/<array_job_id>_<task_id>.out/.err`. Existing condition directories
 are never overwritten. For a failed attempt, freeze into a new run directory.
-The condition manifest fixes 64 unique cells; no task shards the cache history.
+The condition manifest fixes 96 unique cells; no task shards the cache history.
+C16 baseline conditions are queued first without changing request order.
+
+### Inspect live progress and stop only sustained overload
+
+`progress.json` is published every 30 seconds, including when requests stop
+completing. `pressure.live.json` is a separate provisional snapshot, published
+at most once per 30 seconds. Full pressure samples remain buffered until engine
+shutdown. Inspect snapshot timestamps, completed requests, output lengths,
+output tokens/s, requests/s, p95 TTFT/latency, and preemption counters. The runner
+also reports `progress_write_seconds` separately from scheduler observer costs.
+
+```bash
+python -m analysis.check_mixed_progress --conditions "$MIXED_CONDITIONS"
+# Only after inspecting an eligible condition INDEX and its output lengths:
+python -m analysis.check_mixed_progress --conditions "$MIXED_CONDITIONS" --record-stop INDEX
+scancel ARRAY_JOB_ID_INDEX
+```
+
+This helper never cancels jobs. A full KV pool or cache eviction alone is not
+overload. It flags C32/C64 only after three consecutive 60-second windows of
+increasing preemptions, requests/s below 80% of a validated completed matching
+C16 full-pool baseline, and no improvement in p95 TTFT or latency; the first
+60 seconds are excluded. It separately detects 180 seconds without completions
+with preemptions in three full windows (alignment can delay this by up to
+60 seconds). Inspect the evidence before recording/cancelling the matching task.
+Stopped partial results are excluded from complete-trace comparisons.
+
+Reports list pending, running, failed, deliberately stopped, and completed
+conditions separately. Slurm-killed tasks can leave a stale running snapshot;
+check `sacct` as well. Use an explicit `--dependency=afterany:ARRAY_JOB_ID` when
+submitting final CPU analysis, and unset `SBATCH_GRES` for that CPU job. There
+is no monitoring daemon: jobs continue independently when the client closes,
+but early stopping requires an operator. Freeze stopping-policy thresholds in
+the run's launch metadata before submission.
 
 Analyze each seed separately. The first sweep is preliminary; use the frozen
 seed-1 and seed-2 traces in new matrices for independent repeats before drawing
@@ -1049,3 +1106,179 @@ analyzed independently. Nothing in `analysis/` carries a model dimension.
 - Analysis figure defaults describe TinyLlama on an A100. Pass `--n-params`,
   `--model-label`, `--gpu-peak-tflops`, and `--gpu-label` to `plot_report.py`
   for any other configuration.
+
+## Controlled adjacent-batch locality and total KV budgets
+
+This separate study has **192 conditions**: total KV budgets 2/4/8/16 GiB ×
+completed batch sizes/concurrency caps 8/16/32/64 × previous-batch context reuse
+20/50/80% × question-first (`original`) or shared-text-first
+(`stable_first_blind`) × cache off/on. Each condition contains **1,024 total
+requests**, including its first cold batch. A condition owns one GPU; the Slurm
+array permits at most eight independent conditions simultaneously. These are
+complete batch waves, unlike the earlier continuously refilled mixed-traffic
+experiment.
+
+The KV budget excludes model weights and other runtime workspace. It is shared
+by active requests and retained reusable prompt/answer blocks; it is not a
+reserved prefix-cache allocation. Runs use the staged Llama-3.1-8B-Instruct,
+BF16, temperature 0, maximum model length 2,048, at most 64 generated tokens,
+native asynchronous scheduling and chunked prefill, and 2,048 maximum batched
+tokens. There is no CPU or KV offload. Warmup is disjoint, followed by exactly
+one pre-study reset; there are no resets between batches. First-batch requests
+can still share fixed headers or other prefixes with one another.
+
+The immutable approved pool is
+`/scratch/fjavid/prefix_caching_locality/Llama-3.1-8B-Instruct/locality/pools_v2/manifest.json`
+(SHA256 `9a90b9f65db1d8cae1578b84fce7acabe4b661aa5c285465d1f2ad336e03d1bb`).
+**Do not use `pools_v1`**: it was superseded after a synonym edit corrupted a
+named title. The approved pool contains 1,024 distinct context families and
+five query variants per family: two typos, two internal-whitespace variants and
+one anchored synonym edit, each made from the original query. Both layouts use
+the same passages. All 6,144 candidate inputs have exactly one BOS token and
+six distinct model-input sequences per family.
+
+Selection scanned 27,261 inputs and rejected 26,237 as synonym-ineligible. The
+selected subset concentrates on authorship and event dates. Edits are intended
+to preserve meaning; preserved model answer quality has not been established.
+Do not generalize this sample to all RAG queries. Fixed chat/section headers
+remain present: the pool's global prefix is 49 tokens in question-first and 66
+in shared-text-first (48/64 complete tokens at block size 16). Analysis reports
+this header contribution separately; additional cached prefix is not
+necessarily passage text in question-first.
+
+### CPU preparation and freezing
+
+Use the existing approved pool for this run. The commands below select the
+correct model explicitly; the general pipeline default is TinyLlama.
+
+```bash
+export PROJECT_ROOT=/home/fjavid/work/prefix_caching
+cd "$PROJECT_ROOT"
+export MODEL_TAG=Llama-3.1-8B-Instruct
+export MODEL_PATH="$PROJECT_ROOT/models/$MODEL_TAG"
+export SCRATCH_ROOT=/scratch/fjavid/prefix_caching_locality
+export VENV_DIR="$PROJECT_ROOT/.venv"
+source pipeline_config.sh
+load_modules
+activate_venv
+set_offline_env
+export LOCALITY_ROOT="$SCRATCH_ROOT/$MODEL_TAG/locality"
+export LOCALITY_MANIFEST="$LOCALITY_ROOT/pools_v2/manifest.json"
+```
+
+For a future replacement pool, choose a **new, nonexistent** output directory;
+never overwrite an approved pool. This CPU-only command records the selection,
+mutations, exact token IDs and all 12 traces:
+
+```bash
+python -m prompt_mutation.build_locality_pool \
+  --input-jsonl /scratch/fjavid/prefix_caching_mixed/Llama-3.1-8B-Instruct/processed/rag_examples.jsonl \
+  --tokenizer-path "$MODEL_PATH" --output-dir "$LOCALITY_ROOT/pools_next" \
+  --num-bases 1024 --total-requests 1024 --concurrency-caps 8 16 32 64 \
+  --reuse-percents 20 50 80 --order-seeds 0 --mutation-seed 0 \
+  --max-model-len 2048 --max-new-tokens 64
+```
+
+Each trace retires the oldest families first, randomizes equal-age ties and
+batch order, and introduces globally new families in the remaining slots.
+Retained families use unused variants; retired families never return.
+Cumulative rounding keeps aggregate overlap within half a request of its
+fractional target. This is controlled **bounded-age locality**, not uniform
+retention sampling. Inspect mutation samples before approving a replacement.
+
+Freeze matrices only after source changes and their reviews are finished:
+
+```bash
+python -m inference_benchmark.locality_matrix freeze \
+  --manifest "$LOCALITY_MANIFEST" --model-name "$MODEL_PATH" \
+  --order-seed 0 --pilot --max-parallel 8 \
+  --output-dir "$LOCALITY_ROOT/pilot_seed0_01"
+python -m inference_benchmark.locality_matrix freeze \
+  --manifest "$LOCALITY_MANIFEST" --model-name "$MODEL_PATH" \
+  --order-seed 0 --max-parallel 8 \
+  --output-dir "$LOCALITY_ROOT/sweep_seed0_01"
+```
+
+The pilot has 16 complete conditions: budgets 2/16 GiB, caps 8/64, 80% reuse,
+both layouts, cache off/on. It uses the same 1,024-request traces as the full
+study. Matrix freezing validates the pool, records source/runtime/model
+identity, and starts no GPU jobs. A changed source file after freezing requires
+a fresh matrix directory. Committing unchanged source bytes does not change
+the frozen source hashes. Keep the pool and matrices immutable while jobs are
+queued or running. Narval changes remain uncommitted for the user to push later.
+
+### GPU pilot and full launch — deferred until the user's run instruction
+
+No locality GPU inference has been validated yet. The following commands are
+for the next authorized run, beginning with the pilot:
+
+```bash
+export SBATCH_GRES=gpu:1
+export SBATCH_TIME=00:30:00
+export LOCALITY_MAX_PARALLEL=8
+LOCALITY_CONDITIONS="$LOCALITY_ROOT/pilot_seed0_01/conditions.json" bash run_locality.sh
+```
+
+Analyze the pilot after its array finishes. Inspect complete raw validation,
+actual allocation, first-admission mappings, reset/drain evidence, output
+lengths, cache-off zero hits, pressure counters and the figures before the full
+launch. Evictions and preemptions are expected pressure measurements; their
+presence alone does not invalidate a condition or automatically stop the study. The 30-minute per-condition limit is a starting allocation; use pilot
+wall times to revise it if necessary. After the pilot passes validation:
+
+```bash
+LOCALITY_CONDITIONS="$LOCALITY_ROOT/sweep_seed0_01/conditions.json" bash run_locality.sh
+```
+
+Both launchers use `--nodes=1 --ntasks=1 --gres=gpu:1` per array task, with eight
+CPUs and the model's configured host memory. `%8` is the maximum simultaneous
+conditions, not eight GPUs per condition. A worker refuses inference outside a
+Slurm GPU allocation and verifies frozen source/runtime/model identity before
+engine startup. The launcher does not submit an automatic analysis job.
+
+### CPU analysis and scientific figures
+
+Set `LOCALITY_RUN_DIR` to the pilot or full directory. Analysis needs the raw
+request JSONL, `summary.json`, `pressure.json` and pressure sample JSONL for each
+condition, as well as the unchanged pool manifest and candidate request file.
+
+```bash
+export LOCALITY_RUN_DIR="$LOCALITY_ROOT/pilot_seed0_01"  # or sweep_seed0_01
+python -m analysis.analyze_locality \
+  --conditions "$LOCALITY_RUN_DIR/conditions.json" --manifest "$LOCALITY_MANIFEST" \
+  --output "$LOCALITY_RUN_DIR/analysis.json"
+python -m analysis.plot_locality \
+  --analysis "$LOCALITY_RUN_DIR/analysis.json" \
+  --conditions "$LOCALITY_RUN_DIR/conditions.json" --manifest "$LOCALITY_MANIFEST" \
+  --output-dir "$LOCALITY_RUN_DIR/plots" --phase both
+```
+
+An incomplete analysis is written and exits 1, listing pending, running, failed
+and invalid conditions and their unmatched pairs. Plotting such a report keeps
+gaps at requested factor levels and exports all condition states. The pilot
+uses only its requested facet levels; it is not presented as an incomplete
+192-condition sweep.
+
+The default `--phase both` produces separate all-request and post-first-batch
+figures. `--phase all` or `--phase post_first` selects one. All-request rates
+use the 1,024-request study makespan. Post-first rates use 1,024 minus the batch
+size requests, from the second batch's start through final study completion,
+including between-batch bookkeeping. Request percentiles are computed from raw
+observations; neither rates nor percentiles are averaged across batches.
+Whole-condition pressure counters and sampled occupancy are exported separately
+because no counter snapshots establish a post-first pressure interval.
+
+Figures show matched off/on TTFT p95, latency p95, requests/s, output tokens/s,
+benefit percentages and admission cache breakdown, separately for each layout.
+Positive benefit means improvement: `100*(on/off-1)` for throughput and
+`100*(1-on/off)` for times. First-admission reuse is split into common-header
+full blocks and additional prefix; native-final cache counts remain a separate
+diagnostic and can change either way after preemption/readmission. TTFT means
+submission to first streamed token; latency means submission to completion,
+including engine queueing. These one-seed results are descriptive, without CIs.
+
+`plots/index.html` links PNGs, individual PDFs, a combined PDF, absolute metric
+and paired-benefit CSVs, batch timings, whole-condition pressure, all condition
+states, exact plotted-data JSON and input/source/software provenance. Tables
+include p50/p95/p99, output lengths, achieved reuse and unique context counts.
+Synthetic previews are explicitly labeled and are not study results.

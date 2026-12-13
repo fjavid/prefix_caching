@@ -133,18 +133,36 @@ def analyze_matrix(conditions_path, manifest_path=None):
         raise ValueError('Duplicate frozen request IDs.')
     pools = {p['pool_size']: p for p in manifest['pools']}
     reports, missing, invalid = [], [], []
+    pending, running, stopped, failed = [], [], [], []
     hardware = None
     for condition in matrix['conditions']:
         summary_path = path.parent / condition['output_subdir'] / 'summary.json'
-        if not summary_path.is_file():
-            missing.append(condition)
-            continue
         try:
+            stop_path = summary_path.parent / 'stop.json'
+            if stop_path.is_file():
+                stop = json.loads(stop_path.read_text())
+                if (stop['condition'] != condition or stop['status'] != 'stopped'
+                        or any(stop[key] != matrix[key] for key in ('manifest_sha256', 'requests_sha256'))):
+                    raise ValueError('Stop record differs from the frozen condition identity or input hashes.')
+                stopped.append(stop)
+                continue
+            if not summary_path.is_file():
+                missing.append(condition)
+                state = running if (summary_path.parent / 'progress.json').exists() else pending
+                state.append(condition)
+                continue
             summary = json.loads(summary_path.read_text())
             expected = {key: condition[key] for key in
                         ('pool_size', 'layout', 'cache_mode', 'concurrency', 'order_seed')}
-            if summary['condition'] != expected or summary['status'] != 'complete':
-                raise ValueError('Failed/incomplete condition or mismatched condition identity.')
+            if summary['condition'] != expected:
+                raise ValueError('Mismatched condition identity.')
+            if summary['status'] != 'complete':
+                if summary['status'] == 'running':
+                    running.append(condition)
+                    missing.append(condition)
+                    continue
+                failed.append({'condition': condition, 'reason': summary.get('error', summary['status'])})
+                raise ValueError('Failed/incomplete condition.')
             for key in ('manifest_sha256', 'requests_sha256'):
                 if summary[key] != matrix[key]:
                     raise ValueError(f'Condition differs from frozen input: {key}')
@@ -191,20 +209,32 @@ def analyze_matrix(conditions_path, manifest_path=None):
             and (r['requests_per_second'] > report['requests_per_second']
                  or r['ttft_seconds']['p95'] < report['ttft_seconds']['p95']) for r in peers)
     runtime = None
-    if not missing and not invalid:
+    max_parallel = matrix.get('max_parallel', 4)
+    launch_path = path.parent / 'launch.json'
+    if launch_path.is_file():
+        max_parallel = json.loads(launch_path.read_text())['max_parallel']
+    if len(reports) == len(matrix['conditions']):
         if matrix['study'] == 'full':
             runtime = {'observed_condition_gpu_hours': sum(r['condition_wall_clock_seconds'] for r in reports) / 3600}
-        elif len(reports) == 16 and len({r['pool_size'] for r in reports}) == 1:
+        elif len({r['pool_size'] for r in reports}) == 1:
             seconds = sum(26000 / r['requests_per_second'] +
                           4 * (r['condition_wall_clock_seconds'] - r['makespan_seconds']) for r in reports)
-            runtime = {'estimated_full_sweep_gpu_hours': seconds / 3600,
-                       'ideal_four_gpu_elapsed_hours': seconds / 3600 / 4,
-                       'note': 'Pilot rate extrapolation over 416,000 requests and 64 engine lifecycles; '
-                               'not a bound. Pool length/pressure, startup variance, and queue waits can change it.'}
-    return {'schema_version': 1, 'status': 'complete' if not missing and not invalid else 'incomplete',
+            caps = sorted({r['concurrency'] for r in reports})
+            runtime = {'estimated_covered_sweep_gpu_hours': seconds / 3600,
+                       'ideal_elapsed_hours': seconds / 3600 / max_parallel,
+                       'max_parallel': max_parallel, 'covered_concurrency_caps': caps,
+                       'projected_conditions': len(reports) * 4,
+                       'projected_requests': len(reports) * 26000,
+                       'projection_scope': 'full six-cap sweep' if caps == [1, 4, 8, 16, 32, 64]
+                                           else 'only the concurrency caps covered by this pilot',
+                       'note': 'Rate extrapolation over the covered conditions; not a bound. '
+                               'Pool pressure, startup variance, and queue waits can change it.'}
+    return {'schema_version': 1, 'status': 'complete' if len(reports) == len(matrix['conditions']) else 'incomplete',
             'study': matrix['study'], 'interpretation': 'One frozen seed; preliminary until independently repeated.',
             'expected_conditions': len(matrix['conditions']), 'complete_conditions': len(reports),
             'hardware_class': hardware, 'missing_conditions': missing, 'invalid_conditions': invalid,
+            'pending_conditions': pending, 'running_conditions': running,
+            'stopped_conditions': stopped, 'failed_conditions': failed,
             'conditions': reports, 'runtime': runtime,
             'diagnostic_note': 'Main-trace misses alone do not establish eviction; inspect the separate pressure diagnostic.'}
 

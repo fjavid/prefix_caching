@@ -15,6 +15,7 @@ import time
 
 
 SAMPLE_INTERVAL_SECONDS = 0.1
+LIVE_INTERVAL_SECONDS = 30.0
 # Structural upstream v0.20.0 methods. Comments/whitespace may differ in a build;
 # behavior changes require reviewing the hooks and updating these fingerprints.
 NATIVE_METHOD_SHA256 = {
@@ -33,6 +34,8 @@ def source_fingerprint(source):
     # Token IDs and f-string tokenization differ across Python releases. Keep
     # AST structure (including block nesting), ignoring 3.12's empty type_params.
     def structural(value):
+        if value is Ellipsis:
+            return ["Ellipsis"]
         if isinstance(value, ast.AST):
             return [type(value).__name__, [(key, structural(item))
                     for key, item in ast.iter_fields(value) if key != 'type_params' or item]]
@@ -63,6 +66,27 @@ def validate_native_contract():
     return {'vllm_version': vllm.__version__, 'native_method_sha256': actual}
 
 
+
+def validate_locality_native_contract():
+    """Extra native contracts used only by the locality admission measurement."""
+    from vllm.v1.core.sched.output import NewRequestData
+    from vllm.v1.engine.input_processor import InputProcessor
+
+    compatibility = validate_native_contract()
+    methods = {
+        'NewRequestData.from_request': (NewRequestData.from_request,
+            '4b15d91724c29476197753b513b9fc3ab502211dc8314d53e4032aab1bb5a287'),
+        'InputProcessor.assign_request_id': (InputProcessor.assign_request_id,
+            'a25f6bfa00c1505405ef3d72520f7d48aa30ed9d6c072210922bd48b9946f479'),
+    }
+    for name, (method, expected) in methods.items():
+        actual = source_fingerprint(inspect.getsource(method))
+        if actual != expected:
+            raise RuntimeError(f'Unsupported locality admission contract: {name}')
+        compatibility['native_method_sha256'][name] = actual
+    return compatibility
+
+
 def block_occupancy(pool):
     counts = dict.fromkeys(('active', 'inactive_reusable', 'unused', 'reserved'), 0)
     for block in pool.blocks:
@@ -86,6 +110,7 @@ class PressureObserver:
         self.pool = pool
         self.path = Path(path)
         self.samples_path = self.path.with_suffix('.samples.jsonl')
+        self.live_path = self.path.with_suffix('.live.json')
         self.compatibility = compatibility
         self.reset_count = 0
         self.allocation_depth = 0
@@ -117,12 +142,16 @@ class PressureObserver:
         self.counters = dict.fromkeys(('allocation_evicted_blocks', 'other_removed_blocks',
                                       'preemptions', 'scheduler_steps', 'scheduled_tokens'), 0)
         self.batch_histogram = Counter()
+        self.first_admission_cached_tokens = {}
         self.max_running_requests = 0
         self.max_scheduled_tokens = 0
         self.sample_count = 0
+        self.samples = []
         self.last_sample = None
         self.observer_seconds = 0.0
         self.write_seconds = 0.0
+        self.live_write_seconds = 0.0
+        self.last_live_at = float('-inf')
         self.last_sample_at = float('-inf')
         self.reset_at = None
 
@@ -131,13 +160,16 @@ class PressureObserver:
         self.clear()
         self.measuring = True
         self.reset_at = time.perf_counter()
-        self.samples_path.write_text('')
         self.sample(scheduler, force=True)
 
     def scheduled(self, scheduler, output):
         if not self.measuring:
             return
         start = time.perf_counter()
+        # NewRequestData snapshots cached progress before native scheduling adds
+        # step work. A resumed/preempted request must never replace its first hit.
+        for request in getattr(output, 'scheduled_new_reqs', ()):
+            self.first_admission_cached_tokens.setdefault(request.req_id, request.num_computed_tokens)
         self.counters['scheduler_steps'] += 1
         self.counters['scheduled_tokens'] += output.total_num_scheduled_tokens
         self.batch_histogram[len(output.num_scheduled_tokens)] += 1
@@ -146,7 +178,24 @@ class PressureObserver:
         self.observer_seconds += time.perf_counter() - start
         self.sample(scheduler)
 
-    def sample(self, scheduler, force=False, complete=False):
+    def publish_live(self):
+        now = time.perf_counter()
+        if not self.measuring or now - self.last_live_at < LIVE_INTERVAL_SECONDS:
+            return
+        start = time.perf_counter()
+        data = {'schema_version': 1, 'partial': True, 'clock': 'time.perf_counter',
+                'reset_at': self.reset_at, 'reset_count': self.reset_count,
+                'updated_at': now, 'num_gpu_blocks': self.pool.num_gpu_blocks,
+                'counters': dict(self.counters), 'last_sample': self.last_sample,
+                'sample_count': self.sample_count, 'observer_seconds': self.observer_seconds,
+                'live_write_seconds': self.live_write_seconds}
+        temporary = self.live_path.with_suffix('.tmp')
+        temporary.write_text(json.dumps(data) + '\n')
+        temporary.replace(self.live_path)
+        self.live_write_seconds += time.perf_counter() - start
+        self.last_live_at = now
+
+    def sample(self, scheduler, force=False):
         now = time.perf_counter()
         if not self.measuring or (not force and now - self.last_sample_at < SAMPLE_INTERVAL_SECONDS):
             return
@@ -155,16 +204,25 @@ class PressureObserver:
                             'running_requests': len(scheduler.running),
                             'waiting_requests': len(scheduler.waiting)}
         self.sample_count += 1
+        self.samples.append(self.last_sample)
         self.last_sample_at = now
         self.observer_seconds += time.perf_counter() - start
-        start = time.perf_counter()
-        with self.samples_path.open('a') as stream:
-            stream.write(json.dumps(self.last_sample) + '\n')
-        self.write_seconds += time.perf_counter() - start
-        self.flush(complete)
+        self.publish_live()
 
-    def flush(self, complete):
+    def finalize(self, scheduler):
+        # Async model outputs can remain in flight after the client sees its
+        # last token. The native engine drains them before scheduler.shutdown.
+        # Keep full samples in memory until then; the infrequent compact live
+        # snapshot is separate and is never accepted as final telemetry.
+        if not self.measuring:
+            return
+        self.sample(scheduler, force=True)
+        self.measuring = False
         start = time.perf_counter()
+        self.samples_path.write_text(''.join(json.dumps(sample) + '\n' for sample in self.samples))
+        self.write_seconds = time.perf_counter() - start
+        complete = (scheduler.get_num_unfinished_requests() == 0
+                    and self.last_sample['blocks']['active'] == 0)
         data = {
             'schema_version': 1, 'complete': complete, **self.compatibility,
             'clock': 'time.perf_counter', 'reset_at': self.reset_at,
@@ -172,19 +230,26 @@ class PressureObserver:
             'num_gpu_blocks': self.pool.num_gpu_blocks,
             'sample_interval_seconds': SAMPLE_INTERVAL_SECONDS,
             'counters': self.counters, 'last_sample': self.last_sample,
+            'first_admission_cached_tokens': self.first_admission_cached_tokens,
+            'admission_note': 'Internal request IDs; first successful NewRequestData.num_computed_tokens '
+                              'snapshot before step work, never overwritten on resumption.',
             'sample_count': self.sample_count, 'samples_file': self.samples_path.name,
             'scheduler': {'batch_size_histogram': dict(self.batch_histogram),
                           'max_running_requests': self.max_running_requests,
                           'max_scheduled_tokens': self.max_scheduled_tokens},
             'observer_seconds': self.observer_seconds, 'write_seconds': self.write_seconds,
-            'overhead_note': 'Measured counter/sample CPU time and prior snapshot writes. '
-                             'Excludes wrapper dispatch, clock calls and this final snapshot write; '
+            'live_write_seconds': self.live_write_seconds,
+            'overhead_note': 'Measured counter/sample CPU time, including boundary samples. '
+                             'Samples are buffered in memory; write_seconds is final sample serialization/IO '
+                             'after request timing and is excluded from observed_overhead_fraction. '
+                             'Infrequent live snapshot serialization/IO is measured separately in '
+                             'live_write_seconds and included in observed_overhead_fraction. '
+                             'Excludes wrapper dispatch, clock calls and the final metadata write; '
                              'not a measurement of end-to-end throughput perturbation.',
         }
         temporary = self.path.with_suffix('.tmp')
         temporary.write_text(json.dumps(data) + '\n')
         temporary.replace(self.path)
-        self.write_seconds += time.perf_counter() - start
 
 
 def read_pressure(path, capacity, started_at, completed_at):
@@ -192,7 +257,7 @@ def read_pressure(path, capacity, started_at, completed_at):
     data['samples'] = [json.loads(line) for line in
                        (Path(path).parent / data['samples_file']).read_text().splitlines()]
     if (not data['complete'] or data['reset_count'] != 1
-            or data['reset_at'] > started_at or data['flushed_at'] < started_at
+            or data['reset_at'] > started_at or data['flushed_at'] < completed_at
             or data['num_gpu_blocks'] != capacity['num_gpu_blocks']
             or not data['samples'] or len(data['samples']) != data['sample_count']
             or data['samples'][-1] != data['last_sample']
@@ -203,6 +268,5 @@ def read_pressure(path, capacity, started_at, completed_at):
             raise ValueError('Physical KV block accounting is inconsistent.')
         sample['bytes'] = {key: value * capacity['bytes_per_block']
                            for key, value in sample['blocks'].items()}
-    data['observed_overhead_fraction'] = ((data['observer_seconds'] + data['write_seconds'])
-                                          / (completed_at - started_at))
+    data['observed_overhead_fraction'] = (data['observer_seconds'] + data.get('live_write_seconds', 0)) / (completed_at - started_at)
     return data

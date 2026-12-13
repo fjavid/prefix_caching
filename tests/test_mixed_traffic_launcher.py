@@ -27,13 +27,15 @@ class MixedLauncherTests(unittest.TestCase):
                  patch('inference_benchmark.mixed_traffic_matrix.capture_run_metadata', return_value=provenance()):
                 path = freeze_matrix(manifest, root / 'run', root, order_seed=2)
                 matrix = json.loads(path.read_text())
-                self.assertEqual(len(matrix['conditions']), 64)
+                self.assertEqual(len(matrix['conditions']), 96)
+                self.assertEqual(matrix['max_parallel'], 8)
+                self.assertTrue(all(c['concurrency'] == 16 for c in matrix['conditions'][:16]))
                 keys = {(c['pool_size'], c['layout'], c['cache_mode'], c['concurrency']) for c in matrix['conditions']}
-                self.assertEqual(len(keys), 64)
+                self.assertEqual(len(keys), 96)
                 with patch('inference_benchmark.mixed_traffic_matrix.run_mixed_condition') as run:
-                    for i in range(64):
+                    for i in range(96):
                         run_index(path, i)
-                self.assertEqual(len({str(call.args[-1]) for call in run.call_args_list}), 64)
+                self.assertEqual(len({str(call.args[-1]) for call in run.call_args_list}), 96)
                 for call, expected in zip(run.call_args_list, matrix['conditions']):
                     self.assertEqual(call.args[1], expected['pool_size'])
                     self.assertEqual(call.args[4], expected['concurrency'])
@@ -59,10 +61,13 @@ class MixedLauncherTests(unittest.TestCase):
                        MODEL_PATH=str(root), SBATCH_GRES='gpu:a100:1', SBATCH_TEST_LOG=str(log))
             subprocess.run(['bash', str(REPO / 'run_mixed_traffic.sh')], env=env, check=True, capture_output=True)
             submission = json.loads(log.read_text())
-            self.assertIn('--array=0-63%4', submission['args'])
+            self.assertIn('--array=0-95%8', submission['args'])
             self.assertIn('--gres=gpu:a100:1', submission['args'])
             self.assertIn('--ntasks=1', submission['args'])
             self.assertEqual(submission['conditions'], str(path.resolve()))
+            subprocess.run(['bash', str(REPO / 'run_mixed_traffic.sh')], env=dict(env, MIXED_MAX_PARALLEL='6'), check=True, capture_output=True)
+            self.assertIn('--array=0-95%6', json.loads(log.read_text())['args'])
+            self.assertEqual(json.loads((path.parent / 'launch.json').read_text())['max_parallel'], 6)
             # Worker dispatches the frozen index, not shards or reconstructed parameters.
             arguments = root / 'worker-args'
             (venv / 'bin/activate').write_text(f'python() {{ printf "%s\\n" "$@" > "{arguments}"; }}\n')

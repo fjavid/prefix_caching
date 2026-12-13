@@ -2,9 +2,16 @@
 
 Date: 2026-12-09.
 Status: all three coding batches implemented and accepted by Claude review on
-`study/mixed-traffic-concurrency`. Ready for Alliance preparation and GPU pilot;
-no GPU jobs, staging, commits, or pushes performed.
+`study/mixed-traffic-concurrency`. Alliance pools and the GPU pressure diagnostic
+are validated; the 16-condition pilot and analysis passed. Concurrency 32/64
+and live monitoring are implemented and reviewed. The 96-condition seed-0
+sweep is running as array `11924637`, capped at eight GPU tasks; final analysis
+`11924665` follows all tasks. Full research results remain pending.
 Style contract: MVP.
+
+Current execution plan: [Expanded sweep and live monitoring](mixed-traffic-32-64-live-monitoring.md).
+It defines the two extension coding batches and supersedes the four-cap launch
+settings in the completed implementation records below.
 
 ## Agreed direction and reduced first scope
 
@@ -22,9 +29,11 @@ must be measured; simultaneous submission alone does not guarantee a hit.
 
 The first deliverable includes pool construction, concurrent replay at a fixed
 2 GiB KV budget, evidence of eviction, and throughput/TTFT/latency comparisons.
-Keep two deployable layouts and concurrency caps 1, 4, 8, and 16. First validate
-with a small pilot, then run one complete sweep. Repeat the frozen sweep with
-independent seeds before treating small differences as research findings.
+Keep two deployable layouts and concurrency caps **1, 4, 8, 16, 32, and 64**.
+The original 1/4/8/16 pilot has passed. The immediate deliverable is one expanded
+seed-0 sweep, inspecting partial results and recording deliberately stopped
+overload conditions. Further seeds and broader publication experiments are
+deferred; the first sweep remains preliminary.
 
 Explicit active/retained memory partitions, burst ordering, and a separate
 arrival-rate sweep are deferred extensions. A native concurrency sweep does
@@ -69,8 +78,8 @@ record source hashes/revisions and live under a separate study output root.
 
 Use a Slurm job array of independent **single-GPU experiment conditions**.
 Each task runs the full selected pool on one model replica with its own fixed
-2 GiB KV pool. For the current 64-condition first sweep, an illustrative array
-is `--array=0-63%4` with `--gres=gpu:1` per task: at most four conditions can run
+2 GiB KV pool. For the approved 96-condition first sweep, the intended array
+is `--array=0-95%8` with `--gres=gpu:1` per task: at most eight conditions can run
 simultaneously when resources and account limits permit. This is supported by
 the [Alliance job-array documentation](https://docs.alliancecan.ca/wiki/Job_arrays).
 
@@ -91,10 +100,10 @@ the [Alliance job-array documentation](https://docs.alliancecan.ca/wiki/Job_arra
   GPU batch. Preserve the native scheduler and record actual active counts.
 - Stage downloads on the login node; inference and GPU validation execute in
   allocated Slurm jobs. Array submission does not guarantee simultaneous starts.
-- Four continuously available GPUs can ideally reduce 60 GPU-hours of work to
-  roughly 15 elapsed hours, plus startup/imbalance/queue time. GPU-hours are
-  approximately unchanged. First measure pilot condition durations to balance
-  or group tasks if startup overhead proves significant.
+- Eight continuously available GPUs can ideally reduce elapsed time to total
+  GPU-hours divided by eight, plus startup imbalance and queue delays. The
+  32/64 cases have not been measured, so the old pilot estimate does not yet
+  predict the whole expanded sweep.
 
 ## Source and goal
 
@@ -110,7 +119,7 @@ Research question: under what combinations of prefix layout, concurrency,
 and repeated-question frequency does retaining previous KV computation improve
 the throughput/latency frontier at a fixed GPU KV-memory capacity?
 
-## What exists and what was deferred
+## Baseline before this implementation
 
 - `TASKS/cache-population.md:45` explicitly places eviction/mixed-traffic
   experiments in a later stage. `RUNBOOK.md:380` repeats that deferral.
@@ -118,8 +127,9 @@ the throughput/latency frontier at a fixed GPU KV-memory capacity?
 - `inference_benchmark/cache_population.py:make_trace` shuffles source order but
   still puts every base before every mutation. `select_batches` makes groups
   that fit the smallest memory budget; `run_trial` resets before each group.
-- No randomly mixed, capacity-exceeding request stream or concurrent-request
-  experiment has been implemented or GPU-tested in this repository.
+- Before this implementation, the repository had no GPU-tested randomly mixed,
+  capacity-exceeding concurrent-request experiment. The completed pilot is
+  recorded at the end of this plan.
 - The December 9 read-only Narval inspection verified first-repeat jobs
   11807796–11807799, commit `4351635cba32a5c1271fb5fe81c422605133b353`.
   All 96 result files and 167,280 requests passed the existing population
@@ -168,6 +178,36 @@ Sources read on December 9:
    found in these configuration surfaces. The installed Alliance build must
    still be checked before an engine patch is designed.
 
+## Publication directions, deferred
+
+The user approved saving these ideas but deferred their execution. They are
+not acceptance criteria for the immediate 96-condition seed-0 sweep.
+
+- Map when RAG prefix reuse helps or hurts as active concurrency competes for
+  KV capacity. Explain the result with exact token reuse, active versus reusable
+  blocks, allocation eviction, and preemption; semantic similarity alone is
+  not a prefix-cache hit.
+- Investigate whether those measurements support a practical rule for choosing
+  concurrency, rather than only reporting a configuration sweep.
+- Validate any broader claim with additional memory budgets, another model and
+  RAG dataset, and independent seeds with uncertainty estimates. Seeds 1/2 are
+  already frozen but are not part of the immediate submission.
+- Consider explicit active/retained memory partitions and additional workload
+  patterns only through a later scoped plan. Do not add them to this extension.
+
+Closest additional work checked on 2026-12-09:
+
+1. [CacheBlend](https://arxiv.org/abs/2405.16444): RAG context-cache reuse,
+   including non-prefix chunks and selective recomputation.
+2. [CONCUR](https://arxiv.org/abs/2601.22705): cache-aware concurrency control
+   for agentic batch inference and avoidance of cache thrashing.
+3. [Residency Is Not Enough](https://arxiv.org/abs/2612.11419), a recent
+   preprint: prompt-rewrite losses versus eviction losses on agent traces.
+
+Publication is possible as a careful empirical/workshop study, but the current
+single-model, single-budget sweep alone is likely too incremental. This short
+survey does not establish novelty or guarantee acceptance.
+
 ## Memory definition and comparison
 
 Use **2 GiB = 2,147,483,648 bytes of total GPU KV storage**, excluding model
@@ -177,8 +217,8 @@ GPU allocation separately. This does not make an 8B model fit in 2 GiB VRAM.
 ### Native baseline, first
 
 Keep that total fixed for both cache modes. Send concurrent requests and sweep
-the concurrency cap at 1, 4, 8, and 16. Consider extending the sweep only after
-the first results establish a need. Pin token scheduling/chunked-prefill
+the concurrency cap at 1, 4, 8, 16, 32, and 64 after implementing the extension.
+The completed pilot covers 1/4/8/16. Pin token scheduling/chunked-prefill
 settings across cache modes. Record actual active sequences, tokens, and
 preemptions, rather than treating client concurrency as actual GPU batch size.
 
@@ -313,9 +353,10 @@ Show the throughput-versus-p95-TTFT frontier, not only the fastest condition.
 
 ## Implementation batches and estimates
 
-The estimates below were planning estimates for one implementer familiar with
-the repo. Coding and local validation are now complete; Alliance data preparation,
-GPU validation, and research measurements remain to be run.
+The estimates and three batches below record the completed initial four-cap
+implementation. Alliance preparation, the pressure diagnostic, and the original
+16-condition pilot have also passed. The two remaining extension batches are in
+[Expanded sweep and live monitoring](mixed-traffic-32-64-live-monitoring.md).
 
 There are **three coding batches**, followed by an experiment/analysis stage.
 Implement and review each coding batch before proceeding to the next. The
@@ -462,7 +503,7 @@ with GPU runtime estimated separately below.
 
 Freeze the chosen native matrix and run one complete sweep. Use the four
 requested pools and two deployable layouts with uniformly shuffled traffic.
-Use three independent traces/seeds in total for replicated research findings;
+Run seed 0 first. Additional independent seeds are deferred publication work;
 the first full sweep is an initial result, not evidence of run-to-run stability.
 Keep all per-run reports, package/source hashes, traces, and scheduler settings.
 
@@ -479,8 +520,10 @@ Final acceptance:
   intermediate cache resets, deliberate clustering, or separate cache quota.
 - Reports distinguish actual client concurrency, scheduler activity, cache
   hits, and evidence of eviction; they include throughput and latency/TTFT.
-- All 64 first-sweep conditions are complete and matched, or missing/failed
-  conditions are explicitly reported without presenting the sweep as complete.
+- All 96 first-sweep conditions are accounted for. Complete, deliberately
+  stopped, failed, running, and pending cases are distinguished. Partial or
+  stopped cases never enter the complete-run performance comparison, and a
+  sweep with stopped/missing cases is not described as fully completed.
 - The first sweep is labelled preliminary until independent seeds establish
   repeatability. Source/input hashes and the old study's behavior are preserved.
 
@@ -504,47 +547,42 @@ plan based on the native study's findings.
 - Initial GPU pilot: provision roughly **1–2 A100 GPU-hours** for a small
   deliberately over-capacity trace and the chosen concurrency/layout controls.
   Replace the estimate with measurement before the full sweep.
-- First full sweep: 4 pools × 2 layouts × 2 cache modes × 4 concurrency caps
-  × 1 seed = **64 conditions**. The pool sizes sum to 26,000, so this is
-  **416,000 requests**. This includes both cache modes at every concurrency;
+- First full sweep: 4 pools × 2 layouts × 2 cache modes × 6 concurrency caps
+  × 1 seed = **96 conditions**. The pool sizes sum to 26,000, so this is
+  **624,000 requests** if no condition is stopped. This includes both cache modes at every concurrency;
   do not compare only serial cache-on against batched cache-off.
-- The verified first-repeat jobs consumed about 24.9 GPU-hours for 167,280
-  sequential requests, or roughly 0.54 seconds/request including job overhead.
-  Applying that rate to 416,000 requests gives about **62 GPU-hours as a
-  sequential reference**, not a measured prediction or upper bound. Batching
-  is expected to reduce time, while preemption, instrumentation, and new
-  prompt/output lengths can change it. Use approximately 60 GPU-hours as the
-  provisional planning reference, then calculate each condition's duration
-  from pilot throughput before submitting the full sweep.
-- Three total seeds would mean **1,248,000 requests**, or about **186 GPU-hours
-  at the old sequential rate**. Replication approximately triples the first
-  sweep's measured cost; it does not require repeating implementation work.
-- One GPU running for 60 hours uses 60 GPU-hours; four continuously available
-  GPUs could ideally finish the same independent work in about 15 hours.
-  Queue delays are additional. Do not claim a calendar finish date without
-  knowing GPU availability.
+- The completed pilot projects **24.23 GPU-hours for the original 64-condition
+  subset**, not for all 96 conditions. The new 32/64 conditions add unmeasured
+  work and may thrash; update the estimate from their actual progress. Do not
+  divide the old estimate by eight and call it the expanded sweep's duration.
+- Three total six-cap seeds would mean **1,872,000 requests** before stopping.
+  These repeats are deferred. Replication approximately triples the measured
+  cost of one seed; it does not require repeating implementation work.
+- Use up to eight independent single-GPU tasks. Queue delays and task imbalance
+  are additional; an eight-job cap does not guarantee eight allocated GPUs.
 
 ## Fixed decisions and pilot gate
 
 1. The user agrees to the native comparison on all four fixed pools. Keep the
    literal partition as a deferred, separately identifiable implementation stage.
 2. Budget definition: 2 GiB means KV storage rather than whole-device memory.
-   Use current model/generation settings and four native concurrency caps.
+   Use current model/generation settings and six native concurrency caps.
 3. Begin with uniform shuffling only. No burst ordering or extra arrival-rate
    sweep is needed for the first deliverable.
-4. Use a pilot that distinguishes eviction from absence of exact prefix
-   sharing. Before full execution, report measured per-condition throughput,
-   memory evidence, and the resulting GPU-hour estimate. This planning task
-   does not itself submit jobs or authorize an engine patch.
+4. The original pressure diagnostic and pilot have passed. Validate the small
+   extension, source matching, and live monitoring before submission. Inspect
+   the first 32/64 full conditions as results arrive; another complete pilot
+   matrix is not required. Memory saturation alone is not a stopping reason.
 
 ## Recommended next prompt
 
-Sync the reviewed `study/mixed-traffic-concurrency` code to Alliance, prepare the
-frozen inputs using the mixed-traffic section of `RUNBOOK.md`, and run the
-separate pressure diagnostic and 16-condition pilot. Inspect completion, native
-build compatibility, cache-pressure evidence, instrumentation cost, and measured
-runtime estimates before submitting the full 64-condition sweep. Reuse the
-staged Llama model/environment and preserve the previous population study.
+Use MVP and execute the two batches in
+`TASKS/mixed-traffic-32-64-live-monitoring.md` on the current study branch.
+Use Codex implementation and fresh Claude review for each batch, with fresh
+Codex fixes for blockers and at most four review/fix rounds before escalation.
+Then sync final reviewed code, reuse the prepared pools, and freeze a fresh
+96-condition seed-0 matrix with live monitoring and the recorded stopping rule.
+Keep publication extensions deferred.
 
 ## Implementation validation and review record
 
@@ -553,19 +591,52 @@ staged Llama model/environment and preserve the previous population study.
 | Frozen mixed pools | Codex sub-agent | Fresh Claude review, round 1 | No blockers |
 | Concurrent native replay | Fresh Codex sub-agent | Fresh Claude review, round 1 | No blockers |
 | Telemetry, analysis, and Alliance launch integration | Fresh Codex sub-agent | Fresh Claude integration review, round 1 | No blockers |
+| GPU telemetry finalization repair | Fresh Codex sub-agent | Fresh Claude review, round 1 | No blockers |
+| Six-cap sweep and live monitoring | Codex sub-agents | Fresh Claude integration review, round 1 | No blockers |
 
 The requested limit was four review/fix rounds before escalation. Every review
-accepted its slice on the first round, so no post-review repair rounds or
-escalation were needed. A cross-Python fingerprint-construction issue was found
-and corrected during telemetry implementation before its review.
+accepted its slice on the first round; no escalation was needed. A cross-Python
+fingerprint issue was corrected before the initial telemetry review. The first
+GPU diagnostic later exposed a live telemetry snapshot race and costly shared
+filesystem writes. The reviewed repair buffers samples and publishes them once
+at scheduler shutdown; both runners join the engine before reading telemetry.
 
-Final local validation: 72 CPU tests passed, including 20 mixed-study tests;
+Initial implementation validation: 72 CPU tests passed, including 20 mixed-study tests;
 both shell scripts passed syntax checks; all new CLI help checks passed; the
 eight critical-method fingerprints matched upstream vLLM 0.20.0 source under
 the repository virtual environment; whitespace checks passed. No actual GPU
 behavior or performance is inferred from these CPU tests.
 
-Still pending on Alliance: full 4,000-base pool generation and mutation spot
-checks, installed-build compatibility, the controlled eviction diagnostic,
-16-condition pilot, telemetry-overhead inspection, and research runs. The
-checkout remains uncommitted on the study branch.
+Alliance validation on 2026-12-09:
+
+- Prepared 30,000 Natural Questions candidates and froze the nested
+  5,000/6,000/7,000/8,000-request pools with 4,000 bases and three order seeds.
+  Membership, balanced mutation counts, and mutation spot checks passed.
+- All eight installed native-method fingerprints matched. Four additional
+  shutdown-method fingerprints matched the reviewed upstream sources.
+- Diagnostic `11897698` (`diagnostic_02`) passed with 73 requests, 1,255
+  allocation evictions, zero other removals/preemptions, and cached tokens
+  dropping from 480 on the warm repeat to 64 on revisit. Measured observer
+  CPU work was 0.33% of the 29.76-second request makespan; final sample writes
+  took 0.097 seconds outside it. This is not an A/B overhead measurement.
+- Pilot `11898500` and analysis `11898694` completed successfully: 16/16 valid
+  conditions and 3,840 measured requests in `pilot_02`. All requested client
+  concurrency levels 1/4/8/16 were reached; cache-off hits and all preemptions
+  were zero. Cache-on conditions recorded allocation eviction. Measured
+  observer fractions were approximately 0.12–0.23% of request makespan.
+  An earlier array (`11897876`, `pilot_01`) was canceled after its environment
+  dependency setting was ignored; its partial outputs are excluded. The fresh
+  array uses an explicit successful-diagnostic dependency.
+- Study root: `/scratch/fjavid/prefix_caching_mixed/Llama-3.1-8B-Instruct/mixed`.
+  The extension passes 79 CPU tests locally and on Narval (isolated test
+  environment); fresh Claude integration review found no blockers. All 70
+  frozen source-file hashes match the reviewed local checkout.
+- GPU smoke array `11924410`: both 240-request cache-on original-layout cases
+  at C32/C64 passed final analysis, reached their client caps, and drained KV.
+  C32/C64 recorded 6,394/6,476 allocation evictions and 0/9 preemptions. This
+  short operational check does not establish full-pool performance.
+- Full seed-0 array `11924637` is submitted under `sweep_seed0_01`: 96 conditions,
+  624,000 planned requests, eight simultaneous single-GPU tasks, two hours per
+  condition. Analysis `11924665` is CPU-only with `afterany:11924637`. Source
+  changes remain uncommitted on Narval and locally; the user can commit/push
+  from Narval. Keep source contents unchanged while frozen jobs are active.

@@ -230,7 +230,10 @@ class VLLMBackend(BackendBase):
             if self.async_engine is not None:
                 shutdown = getattr(self.async_engine, 'shutdown', None)
                 if callable(shutdown):
-                    result = shutdown()
+                    # Mixed telemetry is published by scheduler.shutdown after
+                    # pending async outputs drain. Allow its final artifact IO
+                    # to finish before joining the engine process.
+                    result = shutdown(timeout=60) if self.mixed_telemetry_path else shutdown()
                     if inspect.isawaitable(result):
                         self._loop.run_until_complete(result)
                 del shutdown

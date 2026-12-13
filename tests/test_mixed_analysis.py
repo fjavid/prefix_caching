@@ -48,7 +48,10 @@ class MixedAnalysisTests(unittest.TestCase):
             path, manifest = self.make_matrix(root)
             report = analyze_matrix(path)
             self.assertEqual(report['status'], 'complete')
-            self.assertEqual(report['complete_conditions'], 16)
+            self.assertEqual(report['runtime']['projected_conditions'], 96)
+            self.assertEqual(report['runtime']['projected_requests'], 624000)
+            self.assertEqual(report['runtime']['max_parallel'], 8)
+            self.assertEqual(report['complete_conditions'], 24)
             self.assertEqual(report['hardware_class'], ['NVIDIA A100', '40960 MiB', '580'])
             self.assertTrue(any(r['on_throughput_p95_ttft_frontier'] for r in report['conditions']))
             condition = report['conditions'][0]
@@ -78,8 +81,30 @@ class MixedAnalysisTests(unittest.TestCase):
                 self.assertGreaterEqual(len(changed['invalid_conditions']), 1, change)
             summary_path.unlink()
             incomplete = analyze_matrix(path)
-            self.assertEqual(incomplete['complete_conditions'], 15)
+            self.assertEqual(incomplete['complete_conditions'], 23)
             self.assertEqual(len(incomplete['missing_conditions']), 1)
+            matrix = json.loads(path.read_text())
+            stop = {'status': 'stopped', 'condition': matrix['conditions'][0],
+                    'manifest_sha256': matrix['manifest_sha256'], 'requests_sha256': matrix['requests_sha256'],
+                    'reason': 'sustained overload', 'evidence': {'windows': []}}
+            (summary_path.parent / 'stop.json').write_text(json.dumps(stop))
+            stopped = analyze_matrix(path)
+            self.assertEqual(len(stopped['stopped_conditions']), 1)
+            self.assertEqual(stopped['complete_conditions'], 23)
+            self.assertIsNone(stopped['runtime'])
+            self.assertEqual(stopped['missing_conditions'], [])
+            (summary_path.parent / 'stop.json').unlink()
+            # Existing completed four-cap pilots project only their covered subset.
+            matrix['conditions'] = [c for c in matrix['conditions'] if c['concurrency'] <= 16]
+            matrix.pop('max_parallel')
+            path.write_text(json.dumps(matrix))
+            summary_path.write_text(json.dumps(original))
+            old = analyze_matrix(path)
+            self.assertEqual(old['complete_conditions'], 16)
+            self.assertEqual(old['runtime']['projected_conditions'], 64)
+            self.assertEqual(old['runtime']['projected_requests'], 416000)
+            self.assertEqual(old['runtime']['max_parallel'], 4)
+            self.assertIn('only', old['runtime']['projection_scope'])
 
     def test_rates_use_makespan_and_percentiles_use_request_timestamps(self):
         with tempfile.TemporaryDirectory() as temporary:

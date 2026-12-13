@@ -11,7 +11,9 @@ from .benchmark_mixed_traffic import CONCURRENCY_CAPS, KV_BUDGET_BYTES, load_tra
 from .run_metadata import capture_run_metadata
 
 
-def freeze_matrix(manifest_path, output_dir, model_name, order_seed=0, pilot=False):
+def freeze_matrix(manifest_path, output_dir, model_name, order_seed=0, pilot=False, max_parallel=8):
+    if max_parallel < 1:
+        raise ValueError('max_parallel must be positive.')
     manifest_path = Path(manifest_path).resolve()
     manifest = json.loads(manifest_path.read_text())
     sizes = [p['pool_size'] for p in manifest['pools']]
@@ -45,11 +47,15 @@ def freeze_matrix(manifest_path, output_dir, model_name, order_seed=0, pilot=Fal
                         'membership_sha256': pool['membership_sha256'],
                         'trace_sha256': trace['trace_sha256'],
                     })
+    # Schedule matched C16 baselines first; frozen request order is unchanged.
+    conditions.sort(key=lambda condition: condition['concurrency'] != 16)
+    for index, condition in enumerate(conditions):
+        condition.update(index=index, output_subdir=f'conditions/{index:03d}')
     matrix = {
         'schema_version': 1, 'protocol': 'mixed_traffic_matrix',
         'study': 'pilot' if pilot else 'full', 'manifest_path': str(manifest_path),
         'manifest_sha256': file_hash(manifest_path), 'requests_sha256': manifest['requests_sha256'],
-        'backend': asdict(config), 'conditions': conditions,
+        'backend': asdict(config), 'conditions': conditions, 'max_parallel': max_parallel,
         'provenance': capture_run_metadata(BenchmarkConfig(config, DatasetConfig(), OutputConfig())),
     }
     output_dir = Path(output_dir)
@@ -98,12 +104,14 @@ def main():
     freeze.add_argument('--model-name', required=True)
     freeze.add_argument('--order-seed', type=int, default=0)
     freeze.add_argument('--pilot', action='store_true', help='Permit a smaller separately prepared pool.')
+    freeze.add_argument('--max-parallel', type=int, default=8)
     run = commands.add_parser('run')
     run.add_argument('--conditions', required=True)
     run.add_argument('--index', required=True, type=int)
     args = parser.parse_args()
     if args.command == 'freeze':
-        print(freeze_matrix(args.manifest, args.output_dir, args.model_name, args.order_seed, args.pilot))
+        print(freeze_matrix(args.manifest, args.output_dir, args.model_name, args.order_seed, args.pilot,
+                            args.max_parallel))
     else:
         print(run_index(args.conditions, args.index))
 

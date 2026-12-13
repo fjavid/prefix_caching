@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 from inference_benchmark.backend_base import GenerationResult
 from inference_benchmark.benchmark_config import BackendConfig
 from inference_benchmark.benchmark_mixed_traffic import (
-    KV_BUDGET_BYTES, load_trace, run_mixed_condition,
+    KV_BUDGET_BYTES, LiveProgress, load_trace, run_mixed_condition,
 )
 from inference_benchmark.benchmark_prefix_cache import make_backend
 from inference_benchmark.vllm_backend import VLLMBackend
@@ -40,7 +40,7 @@ class SimulatedAsyncBackend:
         self.pool = SimpleNamespace(
             blocks=[SimpleNamespace(is_null=i == 0, ref_cnt=0, block_hash=None) for i in range(1024)],
             num_gpu_blocks=1024, get_new_blocks=lambda n: [], _maybe_evict_cached_block=lambda b: False)
-        self.scheduler = SimpleNamespace(running=[], waiting=[])
+        self.scheduler = SimpleNamespace(running=[], waiting=[], get_num_unfinished_requests=lambda: self.active)
 
     def start(self):
         self._loop = asyncio.new_event_loop()
@@ -48,6 +48,12 @@ class SimulatedAsyncBackend:
                                          {'vllm_version': 'cpu-fixture', 'native_method_sha256': {}})
 
     def stop(self):
+        if self.pressure.measuring:
+            # Model a pending empty async output after the client's final
+            # completion. Only engine shutdown publishes the stable artifact.
+            self.pressure.scheduled(self.scheduler, SimpleNamespace(
+                total_num_scheduled_tokens=0, num_scheduled_tokens={}))
+            self.pressure.finalize(self.scheduler)
         self._loop.close()
         self.stopped = True
 
@@ -85,7 +91,7 @@ class SimulatedAsyncBackend:
             completed = time.perf_counter()
             self.pressure.scheduled(self.scheduler, SimpleNamespace(
                 total_num_scheduled_tokens=len(token_ids), num_scheduled_tokens={request_id: len(token_ids)}))
-            self.pressure.sample(self.scheduler, force=True, complete=self.active == 1)
+            self.pressure.sample(self.scheduler, force=True)
             return GenerationResult(
                 text='answer', ttft_seconds=first - submitted,
                 wall_clock_seconds=completed - submitted,
@@ -118,6 +124,52 @@ class MixedRunnerTests(unittest.TestCase):
         self.manifest = build_pool(self.root / 'input.jsonl', self.root / 'pools',
                                    CharacterTokenizer(), num_bases=12,
                                    augmentation_counts=[3, 6, 9, 12], order_seeds=[0, 1])
+
+    def test_64_real_in_flight_requests_and_progress_during_no_completions(self):
+        write_examples(self.root / 'large.jsonl', examples(48))
+        manifest = build_pool(self.root / 'large.jsonl', self.root / 'large_pool',
+                              CharacterTokenizer(), num_bases=48,
+                              augmentation_counts=[24, 48], order_seeds=[0])
+        config = config_for(self.root, 64)
+        backend = SimulatedAsyncBackend(config)
+        output = self.root / 'concurrency64'
+        backend.pressure_path = str(output / 'pressure.json')
+        original_generate = backend.generate_token_ids_async
+        async def delayed_generate(tokens, request_id):
+            await asyncio.sleep(0.03)
+            return await original_generate(tokens, request_id)
+        backend.generate_token_ids_async = delayed_generate
+        publications = []
+        original_publish = LiveProgress.publish
+        def record_publish(progress, now, status='running'):
+            original_publish(progress, now, status)
+            publications.append(json.loads(progress.path.read_text()))
+        with patch('inference_benchmark.benchmark_mixed_traffic.make_backend', return_value=backend), \
+             patch('inference_benchmark.benchmark_mixed_traffic.capture_run_metadata', return_value={}), \
+             patch('inference_benchmark.benchmark_mixed_traffic.PROGRESS_INTERVAL_SECONDS', 0.005), \
+             patch.object(LiveProgress, 'publish', record_publish):
+            path = run_mixed_condition(manifest, 72, 'original', 0, 64, config, output)
+        summary = json.loads(path.read_text())
+        self.assertEqual(summary['status'], 'complete')
+        self.assertEqual(summary['peak_client_in_flight'], 64)
+        self.assertEqual(backend.peak, 64)
+        self.assertGreater(len([p for p in publications if p['completed_requests'] == 0]), 1)
+        self.assertEqual(publications[-1]['completed_requests'], 72)
+        self.assertEqual(publications[-1]['output_tokens'], 144)
+        self.assertTrue(publications[-1]['partial'])
+
+    def test_progress_windows_preserve_preemption_growth_with_no_completions(self):
+        progress = LiveProgress(self.root / 'progress.json', {'concurrency': 64}, 'hash', 72, 100)
+        live_path = self.root / 'pressure.live.json'
+        for elapsed, preemptions in ((0, 0), (60, 4), (120, 9), (180, 15)):
+            live_path.write_text(json.dumps({'updated_at': 100 + elapsed,
+                                            'counters': {'preemptions': preemptions}}))
+            progress.publish(100 + elapsed)
+        data = json.loads(progress.path.read_text())
+        self.assertEqual([w['preemptions_delta'] for w in data['windows']], [4, 5, 6])
+        self.assertEqual(data['preemptions_since_last_completion'], 15)
+        self.assertIsNone(data['last_completed_elapsed_seconds'])
+        self.assertTrue(all(w['requests_per_second'] == 0 for w in data['windows']))
 
     def test_end_to_end_overlap_order_reset_and_streaming_clocks(self):
         for concurrency, cache_on in [(1, True), (4, True), (4, False)]:
@@ -155,6 +207,8 @@ class MixedRunnerTests(unittest.TestCase):
                 self.assertGreater(sum(r['result']['wall_clock_seconds'] for r in measured),
                                    2 * summary['makespan_seconds'])
             self.assertEqual(summary['evidence']['eviction_events'], 0)
+            self.assertEqual(summary['pressure']['counters']['scheduler_steps'], 25)
+            self.assertGreater(summary['pressure']['flushed_at'], summary['completed_at'])
             if not cache_on:
                 self.assertTrue(summary['evidence']['cache_off_zero_hits'])
                 self.assertTrue(all(r['result']['num_cached_tokens'] == 0 for r in measured))
@@ -216,7 +270,9 @@ class AsyncBackendTests(unittest.TestCase):
                 self.assertNotIn('additional_config', kwargs)
                 self.assertEqual(kwargs['cpu_offload_gb'], 0)
                 self.assertIsNone(kwargs['kv_offloading_size'])
+                engine = backend.async_engine
                 backend.stop()
+                engine.shutdown.assert_called_once_with(timeout=60)
 
     def test_scheduler_controls_pass_to_vllm_and_legacy_defaults_stay_unset(self):
         options = {'max_num_seqs': 4, 'max_num_batched_tokens': 2048,

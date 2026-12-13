@@ -53,60 +53,67 @@ def run_diagnostic(manifest_path, model_name, output_dir):
                'provenance': capture_run_metadata(metadata_config)}
     backend = make_backend(config, population_telemetry=True)
     try:
-        backend.start()
-        check_tokenizer(manifest, backend)
-        capacity = backend.cache_capacity()
-        if not 0 <= KV_BUDGET_BYTES - capacity['allocated_bytes'] < capacity['bytes_per_block']:
-            raise ValueError('Diagnostic KV allocation differs from 2 GiB.')
-        summary['capacity'] = capacity
-        frozen_hashes = {r['layouts']['stable_first_blind']['prompt_token_sha256'] for r in rows}
-        for i, prompt in enumerate(WARMUP_PROMPTS):
-            tokens = backend.prompt_token_ids(prompt)
-            if content_hash(tokens) in frozen_hashes:
-                raise ValueError('Diagnostic warmup must be disjoint from prepared prompts.')
-            backend.generate_token_ids(tokens, f'diagnostic-warmup::{i}')
-        if not backend.reset_prefix_cache():
-            raise RuntimeError('Diagnostic reset failed.')
-        started_at = time.perf_counter()
-        anchor = bases[0]
-        anchor_tokens = anchor['layouts']['stable_first_blind']['prompt_token_ids']
-        block_size = capacity['block_size_tokens']
-        anchor_keys = prefix_keys(anchor_tokens, block_size)
-        if len(anchor_keys) < 2:
-            raise ValueError('Diagnostic anchor needs at least two reusable full blocks.')
-        observed = []
-        with (output_dir / 'requests.diagnostic.jsonl').open('x') as stream:
-            def request(row, phase):
-                tokens = row['layouts']['stable_first_blind']['prompt_token_ids']
-                result = backend.generate_token_ids(tokens, f'{phase}::{len(observed)}')
-                check_result(result, tokens, True, config.max_new_tokens)
-                record = {'phase': phase, 'request_id': row['request_id'],
-                          'prompt_token_sha256': content_hash(tokens), 'result': result.to_dict()}
-                observed.append(record)
-                stream.write(json.dumps(record) + '\n')
-                stream.flush()
-                return result
+        try:
+            backend.start()
+            check_tokenizer(manifest, backend)
+            capacity = backend.cache_capacity()
+            if not 0 <= KV_BUDGET_BYTES - capacity['allocated_bytes'] < capacity['bytes_per_block']:
+                raise ValueError('Diagnostic KV allocation differs from 2 GiB.')
+            summary['capacity'] = capacity
+            frozen_hashes = {r['layouts']['stable_first_blind']['prompt_token_sha256'] for r in rows}
+            for i, prompt in enumerate(WARMUP_PROMPTS):
+                tokens = backend.prompt_token_ids(prompt)
+                if content_hash(tokens) in frozen_hashes:
+                    raise ValueError('Diagnostic warmup must be disjoint from prepared prompts.')
+                backend.generate_token_ids(tokens, f'diagnostic-warmup::{i}')
+            if not backend.reset_prefix_cache():
+                raise RuntimeError('Diagnostic reset failed.')
+            started_at = time.perf_counter()
+            anchor = bases[0]
+            anchor_tokens = anchor['layouts']['stable_first_blind']['prompt_token_ids']
+            block_size = capacity['block_size_tokens']
+            anchor_keys = prefix_keys(anchor_tokens, block_size)
+            if len(anchor_keys) < 2:
+                raise ValueError('Diagnostic anchor needs at least two reusable full blocks.')
+            observed = []
+            with (output_dir / 'requests.diagnostic.jsonl').open('x') as stream:
+                def request(row, phase):
+                    tokens = row['layouts']['stable_first_blind']['prompt_token_ids']
+                    result = backend.generate_token_ids(tokens, f'{phase}::{len(observed)}')
+                    check_result(result, tokens, True, config.max_new_tokens)
+                    record = {'phase': phase, 'request_id': row['request_id'],
+                              'prompt_token_sha256': content_hash(tokens), 'result': result.to_dict()}
+                    observed.append(record)
+                    stream.write(json.dumps(record) + '\n')
+                    stream.flush()
+                    return result
 
-            cold = request(anchor, 'cold')
-            warm = request(anchor, 'warm_repeat')
-            if warm.num_cached_tokens < len(anchor_keys) * block_size:
-                raise ValueError('Exact repeat did not demonstrate the expected warm-prefix hit.')
-            unique = set()
-            overflow_target = 2 * (capacity['num_gpu_blocks'] - capacity['reserved_blocks'])
-            for filler in bases[1:]:
-                tokens = filler['layouts']['stable_first_blind']['prompt_token_ids']
-                keys = prefix_keys(tokens, block_size)
-                # A filler must not refresh the anchor's last reusable block.
-                if anchor_keys[-1] in keys:
-                    continue
-                request(filler, 'overflow')
-                unique.update(keys)
-                if len(unique) > overflow_target:
-                    break
-            if len(unique) <= overflow_target:
-                raise ValueError('Prepared bases do not provide >2x-capacity distinct reusable blocks.')
-            revisit = request(anchor, 'revisit')
-        completed_at = time.perf_counter()
+                cold = request(anchor, 'cold')
+                warm = request(anchor, 'warm_repeat')
+                if warm.num_cached_tokens < len(anchor_keys) * block_size:
+                    raise ValueError('Exact repeat did not demonstrate the expected warm-prefix hit.')
+                unique = set()
+                overflow_target = 2 * (capacity['num_gpu_blocks'] - capacity['reserved_blocks'])
+                for filler in bases[1:]:
+                    tokens = filler['layouts']['stable_first_blind']['prompt_token_ids']
+                    keys = prefix_keys(tokens, block_size)
+                    # A filler must not refresh the anchor's last reusable block.
+                    if anchor_keys[-1] in keys:
+                        continue
+                    request(filler, 'overflow')
+                    unique.update(keys)
+                    if len(unique) > overflow_target:
+                        break
+                if len(unique) <= overflow_target:
+                    raise ValueError('Prepared bases do not provide >2x-capacity distinct reusable blocks.')
+                revisit = request(anchor, 'revisit')
+            completed_at = time.perf_counter()
+        finally:
+            try:
+                backend.stop()
+            except Exception as error:
+                summary.update(status='failed', shutdown_error=f'{type(error).__name__}: {error}')
+                raise
         pressure = read_pressure(config.mixed_telemetry_path, capacity, started_at, completed_at)
         counters = pressure['counters']
         if (counters['allocation_evicted_blocks'] <= 0 or counters['other_removed_blocks'] != 0
@@ -125,13 +132,7 @@ def run_diagnostic(manifest_path, model_name, output_dir):
         summary.update(status='failed', error=f'{type(error).__name__}: {error}')
         raise
     finally:
-        try:
-            backend.stop()
-        except Exception as error:
-            summary.update(status='failed', shutdown_error=f'{type(error).__name__}: {error}')
-            raise
-        finally:
-            (output_dir / 'diagnostic.summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+        (output_dir / 'diagnostic.summary.json').write_text(json.dumps(summary, indent=2) + '\n')
     return output_dir / 'diagnostic.summary.json'
 
 

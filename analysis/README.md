@@ -73,6 +73,62 @@ LLM, no internet. Three valid runtimes:
    `RESULTS_ROOT=outputs/benchmark_results` (or wherever you copied to). Use this
    loop for iterating on plots without re-running benchmarks.
 
+## Mixed-traffic cache-on/off figures
+
+`plot_mixed_traffic.py` reads one completed mixed-traffic analysis, its frozen
+condition matrix, and the unchanged pool manifest. It checks full condition
+coverage, matched cache-on/off identities, one request-order seed, and manifest
+hashes. It trusts the upstream analyzer's raw-request validation; plotting does
+not reload the model or rerun inference.
+
+For the completed seed-0 study, the verified local copies are under
+`output/mixed_traffic_seed0/data/`:
+
+```bash
+.venv/bin/python -m analysis.plot_mixed_traffic \
+  --analysis output/mixed_traffic_seed0/data/analysis.json \
+  --conditions output/mixed_traffic_seed0/data/conditions.json \
+  --manifest output/mixed_traffic_seed0/data/pool_manifest.json \
+  --output-dir output/mixed_traffic_seed0/plots
+```
+
+On Narval, after activating the existing environment, use the same command with
+`--analysis "$MIXED_RUN_DIR/analysis.json"`,
+`--conditions "$MIXED_RUN_DIR/conditions.json"`,
+`--manifest "$MIXED_ROOT/pools_v1/manifest.json"`, and
+`--output-dir "$MIXED_RUN_DIR/plots"`.
+
+The output contains 12 figures as PNG and individual PDF files, a combined
+`all_figures.pdf`, and `index.html` with definitions and links. Absolute curves
+show both cache modes for each pool and layout. The two heatmap figures show
+throughput improvement and median or 95th-percentile TTFT/latency reductions.
+CSV tables contain 96 absolute conditions and 48 matched on/off comparisons;
+`plot_manifest.json` records input and plotting-code hashes, settings and
+software versions. Generated figures and input copies remain ignored by Git.
+
+Read the figures as follows:
+
+- Concurrency is the maximum requests in progress, including server queueing,
+  rather than a fixed physical batch size. Throughput is completed requests/s.
+- TTFT is time from submission until the first output token; latency is time
+  until the answer finishes. The median covers half of requests; the 95th
+  percentile covers 95%. These times exclude waiting before submission.
+- Question-first places the question before retrieved passages; shared-text-first
+  places instructions and passages before the question. Layouts stay separate
+  because changing prompt order may also change generated answers.
+- The 5,000/6,000/7,000/8,000-request pools contain 4,000 bases plus
+  1,000/2,000/3,000/4,000 variants: 20%/33.3%/42.9%/50% of all requests.
+  This is similar-question variant share, not exact-prefix cache-hit rate.
+- Positive heatmap values mean improvement: `100*(on/off-1)` for throughput,
+  `100*(1-on/off)` for waiting times. Absolute values are also exported.
+- Evictions replace retained cached blocks. Cache-off eviction counts are zero
+  because reusable prefixes are not retained. Preemptions pause active work
+  under cache pressure and require recomputation. Both are per 1,000 requests.
+
+The figures describe one model, memory budget and request-order seed. Pool size
+and variant share change together. Do not interpret these plots as confidence
+intervals or as isolating repetition share independently of pool size.
+
 ## Direct python invocation
 
 Cluster artifacts are namespaced by `MODEL_TAG`, so the paths below include it.
@@ -175,3 +231,97 @@ match across budgets and cache modes; independent repeats stay separate.
 
 Use the Alliance procedure in `RUNBOOK.md`. The user-reported single-batch
 Narval pilot passed; GPU checks for batching and the full matrix are pending.
+
+## Controlled locality and KV-budget analysis
+
+`analyze_locality.py` validates the new controlled-locality raw artifacts against
+one frozen matrix and immutable pool. This is separate from the shuffled
+mixed-traffic experiment: every condition runs 1,024 requests in completed batch
+waves, with previous-batch context reuse and oldest-family retirement. The full
+matrix has 192 conditions (2/4/8/16 GiB × caps 8/16/32/64 × reuse 20/50/80% × two
+layouts × cache off/on); the 16-condition pilot covers budget/cap extremes and
+80% reuse. A KV budget is total shared active plus reusable KV storage,
+including answer blocks, and excludes model weights/workspace.
+
+Use the environment and approved `pools_v2` path in `RUNBOOK.md`:
+
+```bash
+LOCALITY_ROOT=/scratch/fjavid/prefix_caching_locality/Llama-3.1-8B-Instruct/locality
+LOCALITY_RUN_DIR="$LOCALITY_ROOT/pilot_seed0_01"  # or sweep_seed0_01
+python -m analysis.analyze_locality \
+  --conditions "$LOCALITY_RUN_DIR/conditions.json" \
+  --manifest "$LOCALITY_ROOT/pools_v2/manifest.json" \
+  --output "$LOCALITY_RUN_DIR/analysis.json"
+python -m analysis.plot_locality \
+  --analysis "$LOCALITY_RUN_DIR/analysis.json" \
+  --conditions "$LOCALITY_RUN_DIR/conditions.json" \
+  --manifest "$LOCALITY_ROOT/pools_v2/manifest.json" \
+  --output-dir "$LOCALITY_RUN_DIR/plots" --phase both
+```
+
+Analysis independently checks frozen pool/trace hashes, source/runtime/model
+and tokenizer identity, allocated KV budget, hardware class, request coverage,
+submission order, batch barriers, timestamp bounds, request lengths and cache
+counts. Native pressure metadata/samples must agree with the summary and all
+first-admission IDs must map one-to-one to frozen request IDs. Cache-off hits
+must be zero. Every on/off comparison matches budget, cap, reuse, layout and
+seed; no factors or repeats are pooled.
+
+The report contains one entry per valid condition with two `phases`:
+
+- `all`: all 1,024 requests, from study start through study completion.
+- `post_first`: the remaining `1024 - concurrency` requests, from the second
+  batch's start through study completion, including between-batch bookkeeping.
+
+Both phases report TTFT and latency p50/p95/p99, requests/s, output tokens/s,
+prompt/output lengths, admission/header/additional-prefix/final cache counts,
+achieved overlap and unique context counts. TTFT measures submission to first
+streamed token; latency measures submission to completion. Percentiles pool
+raw request observations, and rates divide phase totals by the phase makespan.
+The initially cold batch can share headers/prefixes internally. Warmup/startup
+are excluded, with exactly one reset before the study and none between waves.
+`pressure_whole_condition` explicitly retains the whole-run counter scope; no
+post-first eviction/preemption count is inferred without boundary snapshots.
+Occupancy peaks are sampled, not exact event maxima. Batch timings are retained.
+
+First successful scheduler-admission cached tokens are the reuse measurement.
+The global common header is rounded down to full blocks and separated from
+additional-prefix hits. Additional prefix is not necessarily passage text in
+question-first. Native-final counts are a separate diagnostic: preemption and
+readmission may change them in either direction, so their difference from
+admission is not given a causal interpretation.
+
+An incomplete report exits 1 and lists pending/running/failed/invalid condition
+states and every incomplete pair. It can still be plotted: unavailable requested
+conditions remain gaps, and benefits require both valid modes. Pilot facets use
+only pilot factor levels; full facets use three reuse rows and four budget
+columns, with concurrency on each x-axis. Separate figures show each layout
+and phase, with cache off/on curves for TTFT p95, latency p95, requests/s and
+output tokens/s, matched benefits, and cache-count breakdown. Positive benefit
+is better: `100*(on/off-1)` for throughput, `100*(1-on/off)` for time; negatives
+remain visible when cache on hurts. Default `--phase both` exports 24 figures;
+`--phase all` or `--phase post_first` exports 12. No confidence intervals are
+claimed from the single order seed.
+
+Outputs are PNGs, individual PDFs, `all_figures.pdf`, `index.html`,
+`condition_metrics.csv`, `paired_benefits.csv`, `condition_states.csv`,
+`pressure_whole_condition.csv`, `batches.csv`, `plotted_data.json` and
+`plot_manifest.json`. Tables always retain both phases even when a single phase
+is plotted. The plotted-data JSON contains exact values and facet levels;
+provenance records input/source hashes and plotting package versions. The
+plotter verifies report/matrix/manifest identity but relies on the analyzer's
+raw validation, so rerun analysis after any raw-artifact change.
+
+The approved pool's anchored synonym eligibility selected 1,024 families from
+27,261 scanned inputs (26,237 ineligible), concentrating on authorship/event-date
+questions. Five variants per family are built from the original query; contexts
+and passages remain fixed in both layouts. Meaning preservation is intended,
+and model answer quality is not established. Report this sample limitation and
+the bounded-age retention policy with results. Fixed headers remain in the
+input; this study does not bypass server templating.
+
+CPU validation uses `python -m unittest discover -s tests -p test_locality_analysis.py -v`.
+Its full-grid synthetic data deliberately vary every factor, include final cache
+counts above and below admission, and use different cold/post-first timings.
+`--synthetic` prominently marks preview figures; those previews are not GPU
+results. The real GPU pilot remains a required next-run validation.
